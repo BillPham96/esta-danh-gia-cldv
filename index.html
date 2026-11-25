@@ -149,6 +149,10 @@ main{max-width:1640px;margin:0 auto;padding:22px 20px 60px}
 .lineitem .t{font-weight:600;font-size:12px}
 .lineitem .m{font-size:11px;color:var(--ink-3)}
 .lineitem .amt{font-weight:700;color:var(--aub);text-align:right;font-variant-numeric:tabular-nums}
+.lineitem.oth{border-left-color:var(--aub)}
+.tag-oth{display:inline-block;background:var(--aub);color:#fff;border-radius:3px;font-size:9.5px;font-weight:700;padding:1px 5px;margin-right:4px;letter-spacing:.03em;vertical-align:1px}
+.ddchk{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--ink-2);cursor:pointer;white-space:nowrap}
+.ddchk input{width:auto;margin:0}
 .lineitem .acts{grid-column:2;display:flex;gap:2px;justify-content:flex-end}
 .totalbar{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:var(--aub);color:var(--cream-l);border-radius:4px;margin-top:10px;font-size:12px}
 .totalbar b{font-size:15px;font-variant-numeric:tabular-nums}
@@ -989,6 +993,16 @@ function amountRange(c, item, line){
   return null;
 }
 /** Đếm số lần vi phạm trước đó cùng mã lỗi (để gợi ý Lần 1/2/3) */
+/* ---- Lỗi khác: lỗi ngoài khung chế tài của HĐ ---- */
+const OTHER_CODE='KHÁC';
+const OTHER_GROUPS=['Thái độ – ứng xử','Nhân sự – quân số','Nghiệp vụ – quy trình','Vệ sinh – môi trường','An ninh – an toàn','Tài sản – thiết bị','Khác'];
+const OTHER_REF='Ngoài khung chế tài HĐ – xử lý theo nội quy tòa nhà/SOP vận hành';
+/** Lỗi theo HĐ luôn khấu trừ; lỗi khác chỉ khấu trừ khi admin tick */
+function isDeducted(l){ return !l.other || !!l.deduct; }
+/** Khóa đếm tái phạm: lỗi HĐ theo mã, lỗi khác theo nhóm */
+function lineKey(l){ return l.other ? 'OTHER|'+(l.group||'Khác') : l.code; }
+function lineLabel(l){ return l.other ? 'Lỗi khác – '+(l.group||'Khác') : l.title; }
+function otherNote(l, rec){ if(!l.other) return ''; return isDeducted(l) ? 'Có khấu trừ phí DV' : (rec && rec.status==='approved' ? 'Không khấu trừ phí DV' : 'Khấu trừ: chờ admin quyết định'); }
 function priorCount(rec, code, uptoLineIdx){
   const c=getContract(rec.contractKey); const per = c && c.offensePeriod==='term' ? null : periodOf(rec.dateTime);
   let n=0;
@@ -997,12 +1011,12 @@ function priorCount(rec, code, uptoLineIdx){
     if(r.status==='rejected' || r.status==='returned') return; // biên bản bị từ chối không tính là 1 lần vi phạm
     if(per && periodOf(r.dateTime)!==per) return;
     if((r.dateTime||'') > (rec.dateTime||'')) return;
-    (r.lines||[]).forEach(l=>{ if(l.code===code) n++; });
+    (r.lines||[]).forEach(l=>{ if(lineKey(l)===code) n++; });
   });
-  (rec.lines||[]).forEach((l,i)=>{ if(i<uptoLineIdx && l.code===code) n++; });
+  (rec.lines||[]).forEach((l,i)=>{ if(i<uptoLineIdx && lineKey(l)===code) n++; });
   return n;
 }
-function recTotals(r){ let fine=0, comp=0; (r.lines||[]).forEach(l=>{ fine+=Number(l.amount)||0; comp+=Number(l.comp)||0; }); return {fine, comp}; }
+function recTotals(r){ let fine=0, comp=0, deduct=0; (r.lines||[]).forEach(l=>{ const a=Number(l.amount)||0; fine+=a; if(isDeducted(l)) deduct+=a; comp+=Number(l.comp)||0; }); return {fine, comp, deduct, nonDeduct:fine-deduct}; }
 function nextRecordNo(rec){
   const y=(rec.dateTime||nowLocal()).slice(0,4); const svc=SERVICES[rec.service].code; const b=BUILDINGS[rec.building].short;
   const same=DB.records.filter(r=>r.no && r.building===rec.building && r.service===rec.service && (r.no.split('/')[1]===y));
@@ -1022,7 +1036,7 @@ function monthSummary(key, period){
   const recs=DB.records.filter(r=>r.contractKey===key && periodOf(r.dateTime)===period).sort((a,b)=>(a.dateTime||'').localeCompare(b.dateTime||''));
   const approved=recs.filter(r=>r.status==='approved');
   const notApproved=recs.filter(r=>r.status!=='approved');
-  let fines=0, comp=0, lines=0; approved.forEach(r=>{ const t=recTotals(r); fines+=t.fine; comp+=t.comp; lines+=(r.lines||[]).length; });
+  let fines=0, finesOut=0, comp=0, lines=0; approved.forEach(r=>{ const t=recTotals(r); fines+=t.deduct; finesOut+=t.nonDeduct; comp+=t.comp; lines+=(r.lines||[]).length; });
   const fee=Number(c.monthlyFee)||0;
   const audit=DB.audits[`${key}_${period}`]||{};
   const score = audit.score===''||audit.score==null ? null : Number(audit.score);
@@ -1057,7 +1071,7 @@ function monthSummary(key, period){
   });
   approved.forEach(r=>(r.lines||[]).forEach(l=>{ if(/chấm dứt|dừng/i.test(l.action||'')) alerts.push({lv:'bad', t:`BB ${r.no}: lỗi "${l.title}" có chế tài "${l.action}".`}); }));
   if(notApproved.length) alerts.push({lv:'warn', t:`Còn ${notApproved.length} biên bản chưa được duyệt trong tháng — chưa được tính vào tổng hợp.`});
-  return {c, recs, approved, notApproved, fines, comp, fee, audit, score, tier, gap, qPct, extraPct, qualityDeduct, penaltyTotal, capAmt, total:penaltyTotal+comp, alerts, lines};
+  return {c, recs, approved, notApproved, fines, finesOut, comp, fee, audit, score, tier, gap, qPct, extraPct, qualityDeduct, penaltyTotal, capAmt, total:penaltyTotal+comp, alerts, lines};
 }
 
 /* =====================================================================
@@ -1094,12 +1108,12 @@ function renderRecordDoc(rec, photos, opt={}){
   const lines=rec.lines||[];
   const rows = lines.length ? lines.map((l,i)=>`<tr>
       <td class="c">${i+1}</td>
-      <td><b>${esc(l.title)}</b><div style="color:#666;font-size:9.5px">${esc(l.ref||'')}</div></td>
+      <td><b>${esc(l.title)}</b>${l.other?`<div style="color:#A46427;font-size:9.5px;font-weight:600">Lỗi khác · ${esc(l.group||'Khác')}</div>`:''}<div style="color:#666;font-size:9.5px">${esc(l.ref||'')}</div></td>
       <td class="c">${l.level||1}</td>
       <td class="c">${l.qty||1}</td>
       <td>${nl2br(l.detail||'')}</td>
       <td>${esc(l.action||'')}${l.comp?`<div style="font-size:9.5px;color:#666">Bồi thường: ${fmtd(l.comp)}</div>`:''}</td>
-      <td class="r">${fmt(l.amount)}</td></tr>`).join('')
+      <td class="r">${fmt(l.amount)}${l.other&&Number(l.amount)?`<div style="font-size:8.5px;color:#666;font-weight:400">${otherNote(l,rec)}</div>`:''}</td></tr>`).join('')
     : `<tr><td colspan="7" class="c" style="color:#999;padding:16px">(Chưa có lỗi vi phạm)</td></tr>`;
   const imgs=(photos||[]).filter(Boolean);
   const approved=rec.status==='approved';
@@ -1113,7 +1127,7 @@ function renderRecordDoc(rec, photos, opt={}){
     ${docHdr(c, rec.no, rec.dateTime)}
     <h1>BIÊN BẢN GHI NHẬN VI PHẠM</h1>
     <div class="h1sub">VÀ ÁP DỤNG CHẾ TÀI ${esc(S.full.toUpperCase())}</div>
-    <ul class="basis">${basisList(c).map(x=>`<li>${x}</li>`).join('')}<li>Căn cứ kết quả kiểm tra, ghi nhận thực tế tại hiện trường${rec.source?` (${esc(rec.source)})`:''}.</li></ul>
+    <ul class="basis">${basisList(c).map(x=>`<li>${x}</li>`).join('')}${lines.some(l=>l.other)?'<li>Căn cứ Nội quy tòa nhà và quy trình vận hành (SOP) của Bên A đối với các lỗi ngoài khung chế tài của Hợp đồng.</li>':''}<li>Căn cứ kết quả kiểm tra, ghi nhận thực tế tại hiện trường${rec.source?` (${esc(rec.source)})`:''}.</li></ul>
     <p>Hôm nay, vào lúc ${tHM(rec.dateTime)||'……'} ${dLong(rec.dateTime)}, tại ${esc(rec.location||'……………')} – Tòa nhà ${esc(b.name)} (${esc(b.addr)}), chúng tôi gồm:</p>
     <div class="parties">
       <div class="pb"><div class="pt">Bên A – Bên sử dụng dịch vụ</div><b>${esc(c.partyA.name)}</b><div>Đại diện: <b>${esc(rec.repA||'……………')}</b></div><div>Chức vụ: ${esc(rec.roleA||'')}</div></div>
@@ -1122,11 +1136,13 @@ function renderRecordDoc(rec, photos, opt={}){
     </div>
     <p style="margin-top:8px">Cùng tiến hành lập biên bản ghi nhận vi phạm của Bên B trong quá trình cung cấp ${esc(S.full.toLowerCase())} như sau:</p>
     <h4>I. Nội dung vi phạm và chế tài áp dụng</h4>
-    <table class="dt"><thead><tr><th style="width:26px">STT</th><th>Hành vi vi phạm (căn cứ)</th><th style="width:34px">Lần</th><th style="width:30px">SL</th><th style="width:150px">Diễn giải tại hiện trường</th><th style="width:130px">Hình thức xử lý theo HĐ</th><th style="width:78px">Số tiền (đ)</th></tr></thead>
+    <table class="dt"><thead><tr><th style="width:26px">STT</th><th>Hành vi vi phạm (căn cứ)</th><th style="width:34px">Lần</th><th style="width:30px">SL</th><th style="width:150px">Diễn giải tại hiện trường</th><th style="width:130px">Hình thức xử lý</th><th style="width:78px">Số tiền (đ)</th></tr></thead>
     <tbody>${rows}</tbody>
     <tfoot><tr><td colspan="6" class="r">TỔNG TIỀN PHẠT VI PHẠM</td><td class="r">${fmt(t.fine)}</td></tr>
-    ${t.comp?`<tr><td colspan="6" class="r">BỒI THƯỜNG THIỆT HẠI</td><td class="r">${fmt(t.comp)}</td></tr><tr><td colspan="6" class="r">TỔNG KHẤU TRỪ</td><td class="r">${fmt(t.fine+t.comp)}</td></tr>`:''}</tfoot></table>
-    <div class="words">Bằng chữ: ${numToWords(t.fine+t.comp)}.</div>
+    ${t.comp?`<tr><td colspan="6" class="r">BỒI THƯỜNG THIỆT HẠI</td><td class="r">${fmt(t.comp)}</td></tr>`:''}
+    ${t.nonDeduct?`<tr><td colspan="6" class="r" style="font-weight:400">Trừ: tiền phạt lỗi khác (ngoài khung HĐ) ${rec.status==='approved'?'không khấu trừ':'chưa được admin xác nhận khấu trừ'}</td><td class="r" style="font-weight:400">(${fmt(t.nonDeduct)})</td></tr>`:''}
+    ${t.comp||t.nonDeduct?`<tr><td colspan="6" class="r">TỔNG KHẤU TRỪ VÀO PHÍ DỊCH VỤ</td><td class="r">${fmt(t.deduct+t.comp)}</td></tr>`:''}</tfoot></table>
+    <div class="words">Bằng chữ${t.comp||t.nonDeduct?' (tổng khấu trừ)':''}: ${numToWords(t.deduct+t.comp)}.</div>
     <h4>II. Yêu cầu khắc phục</h4>
     <div class="box">${nl2br(rec.remedy||'')}${rec.remedyDeadline?`<div style="margin-top:4px"><b>Thời hạn hoàn thành:</b> trước ${dDMY(rec.remedyDeadline)}.</div>`:''}</div>
     ${imgs.length?`<h4>III. Hình ảnh minh chứng</h4><div class="imgs">${imgs.map((s,i)=>`<figure><img src="${s}"><figcaption>Ảnh ${i+1}</figcaption></figure>`).join('')}</div>`:''}
@@ -1135,7 +1151,7 @@ function renderRecordDoc(rec, photos, opt={}){
     ${rec.opinionA?`<div style="font-size:10.5px"><b>Ý kiến của Bên A:</b></div><div class="box">${nl2br(rec.opinionA)}</div>`:''}
     <h4>${imgs.length?'V':'IV'}. Kết luận</h4>
     <p>${esc(c.clauses&&c.clauses.deduct||'')}</p>
-    <p>Số tiền phạt nêu trên được khấu trừ trực tiếp vào phí dịch vụ tháng ${periodLabel(periodOf(rec.dateTime))} của Bên B. Biên bản được lập thành 02 bản có giá trị pháp lý như nhau, mỗi bên giữ 01 bản; các bên đã đọc lại, thống nhất nội dung và cùng ký tên dưới đây.${rec.witness?' Trường hợp người vi phạm không ký, biên bản có giá trị khi có chữ ký của người làm chứng.':''}</p>
+    <p>${t.comp||t.nonDeduct?'Tổng khấu trừ nêu trên':'Số tiền phạt nêu trên'} được khấu trừ trực tiếp vào phí dịch vụ tháng ${periodLabel(periodOf(rec.dateTime))} của Bên B. Biên bản được lập thành 02 bản có giá trị pháp lý như nhau, mỗi bên giữ 01 bản; các bên đã đọc lại, thống nhất nội dung và cùng ký tên dưới đây.${rec.witness?' Trường hợp người vi phạm không ký, biên bản có giá trị khi có chữ ký của người làm chứng.':''}</p>
     ${signBlock(sigs)}
     ${approved?`<div class="approval">Mã biên bản: ${esc(rec.no||'')} · Người lập: ${esc(rec.createdBy&&rec.createdBy.name||'')} · Admin duyệt: ${esc(rec.approvedBy||'')} – ${dDMY(rec.approvedAt||rec.createdAt)}</div>`:''}
     <div class="foot">${FOOTER}</div>
@@ -1146,7 +1162,7 @@ function renderRecordDoc(rec, photos, opt={}){
 function renderSummaryDoc(key, period, opt={}){
   const S=monthSummary(key, period); const c=S.c; const b=BUILDINGS[c.building]; const Sv=SERVICES[c.service];
   let stt=0;
-  const rows=S.approved.flatMap(r=>(r.lines||[]).map(l=>`<tr><td class="c">${++stt}</td><td>${dDMY(r.dateTime)}</td><td>${esc(r.no||'')}</td><td>${esc(l.title)}</td><td class="c">${l.level||1}</td><td>${esc(l.action||'')}</td><td class="r">${fmt(l.amount)}</td><td class="r">${l.comp?fmt(l.comp):''}</td></tr>`)).join('')
+  const rows=S.approved.flatMap(r=>(r.lines||[]).map(l=>`<tr><td class="c">${++stt}</td><td>${dDMY(r.dateTime)}</td><td>${esc(r.no||'')}</td><td>${esc(l.title)}${l.other?`<div style="font-size:9px;color:#A46427">Lỗi khác · ${esc(l.group||'Khác')}</div>`:''}</td><td class="c">${l.level||1}</td><td>${esc(l.action||'')}</td><td class="r">${isDeducted(l)?fmt(l.amount):`<span style="color:#999">${fmt(l.amount)}*</span>`}</td><td class="r">${l.comp?fmt(l.comp):''}</td></tr>`)).join('')
     || `<tr><td colspan="8" class="c" style="color:#999;padding:14px">Không có biên bản vi phạm trong tháng</td></tr>`;
   const no=`TH-${period.replace('-','')}/${SERVICES[c.service].code}-${b.short}`;
   return `<div class="doc ${opt.pdf?'pdf':''} ${opt.breakBefore?'pb-before':''}">
@@ -1162,7 +1178,8 @@ function renderSummaryDoc(key, period, opt={}){
     <div class="kpirow"><div><div class="l">Số biên bản</div><div class="v">${S.approved.length}</div></div><div><div class="l">Tiền phạt theo BB</div><div class="v">${fmt(S.fines)}</div></div><div><div class="l">Trừ theo chất lượng</div><div class="v">${fmt(S.qualityDeduct)}</div></div><div><div class="l">Tổng khấu trừ</div><div class="v">${fmt(S.total)}</div></div></div>
     <h4>I. Chi tiết vi phạm trong tháng</h4>
     <table class="dt"><thead><tr><th style="width:26px">STT</th><th style="width:62px">Ngày</th><th style="width:110px">Số BB</th><th>Hành vi vi phạm</th><th style="width:30px">Lần</th><th style="width:120px">Chế tài</th><th style="width:70px">Phạt (đ)</th><th style="width:62px">Bồi thường</th></tr></thead><tbody>${rows}</tbody>
-    <tfoot><tr><td colspan="6" class="r">Cộng</td><td class="r">${fmt(S.fines)}</td><td class="r">${S.comp?fmt(S.comp):''}</td></tr></tfoot></table>
+    <tfoot><tr><td colspan="6" class="r">Cộng${S.finesOut?' (tiền phạt được khấu trừ)':''}</td><td class="r">${fmt(S.fines)}</td><td class="r">${S.comp?fmt(S.comp):''}</td></tr></tfoot></table>
+    ${S.finesOut?`<div style="font-size:9.5px;color:#666;margin-top:4px">(*) Lỗi khác ngoài khung chế tài HĐ, Quản lý vận hành quyết định không khấu trừ vào phí dịch vụ (${fmtd(S.finesOut)}) — chỉ ghi nhận để đánh giá chất lượng dịch vụ và theo dõi tái phạm.</div>`:''}
     <h4>II. Đánh giá chất lượng dịch vụ tháng</h4>
     <table class="dt"><tbody>
       <tr><td style="width:200px">Điểm đánh giá (tỷ lệ % đạt)</td><td>${S.score!=null?`<b>${S.score}%</b>`:'<i>Chưa nhập</i>'}${S.tier?` → ${esc(S.tier.label)}`:''}</td></tr>
@@ -1209,8 +1226,9 @@ function renderNoticeDoc(n, opt={}){
   const c=getContract(n.contractKey); const b=BUILDINGS[c.building]; const Sv=SERVICES[c.service]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
   const recs=(n.recordIds||[]).map(id=>DB.records.find(r=>r.id===id)).filter(Boolean).sort((a,b)=>(a.dateTime||'').localeCompare(b.dateTime||''));
   let stt=0, sum=0, needReplace=false;
-  const rows=recs.flatMap(r=>(r.lines||[]).map(l=>{ sum+=Number(l.amount)||0; if(/thay|điều chuyển|sa thải|đổi người/i.test(l.action||'')) needReplace=true;
-    return `<tr><td class="c">${++stt}</td><td>${dDMY(r.dateTime)} ${tHM(r.dateTime)}</td><td>${esc(r.no||'')}</td><td>${esc(l.title)}${r.violator?`<div style="font-size:9.5px;color:#666">Nhân sự: ${esc(r.violator)}</div>`:''}</td><td class="c">${l.level||1}</td><td>${esc(l.action||'')}</td><td class="r">${fmt(l.amount)}</td></tr>`; })).join('');
+  let sumOut=0;
+  const rows=recs.flatMap(r=>(r.lines||[]).map(l=>{ if(isDeducted(l)) sum+=Number(l.amount)||0; else sumOut+=Number(l.amount)||0; if(/thay|điều chuyển|sa thải|đổi người/i.test(l.action||'')) needReplace=true;
+    return `<tr><td class="c">${++stt}</td><td>${dDMY(r.dateTime)} ${tHM(r.dateTime)}</td><td>${esc(r.no||'')}</td><td>${esc(l.title)}${l.other?`<div style="font-size:9px;color:#A46427">Lỗi khác · ${esc(l.group||'Khác')}</div>`:''}${r.violator?`<div style="font-size:9.5px;color:#666">Nhân sự: ${esc(r.violator)}</div>`:''}</td><td class="c">${l.level||1}</td><td>${esc(l.action||'')}</td><td class="r">${isDeducted(l)?fmt(l.amount):`<span style="color:#999">${fmt(l.amount)}*</span>`}</td></tr>`; })).join('');
   const S = n.period ? monthSummary(n.contractKey, n.period) : null;
   const reqs=[];
   reqs.push(`Chấn chỉnh ngay đội ngũ nhân sự tại Tòa nhà ${esc(b.name)}; khắc phục triệt để các vi phạm nêu trên trong vòng <b>${n.deadlineDays||c.remedyDays||3} ngày</b> kể từ ngày nhận Thông báo này.`);
@@ -1229,7 +1247,7 @@ function renderNoticeDoc(n, opt={}){
     <p style="text-align:center;margin:6px 0 12px"><b>Kính gửi: ${esc(c.partyB.name||'……………')}</b></p>
     <ul class="basis">${basisList(c).map(x=>`<li>${x}</li>`).join('')}${recs.length?`<li>Căn cứ ${recs.length} biên bản ghi nhận vi phạm đã được các bên ký xác nhận.</li>`:''}</ul>
     <p>${esc(c.partyA.name)} – Ban Quản lý Tòa nhà ${esc(b.name)} (do ESTA Property Management vận hành) trân trọng thông báo đến Quý Công ty về các vi phạm trong quá trình cung cấp ${esc(Sv.full.toLowerCase())} tại Tòa nhà${n.period?` trong tháng ${periodLabel(n.period)}`:''} như sau:</p>
-    ${rows?`<table class="dt"><thead><tr><th style="width:26px">STT</th><th style="width:78px">Thời điểm</th><th style="width:110px">Số biên bản</th><th>Hành vi vi phạm</th><th style="width:30px">Lần</th><th style="width:120px">Chế tài</th><th style="width:70px">Phạt (đ)</th></tr></thead><tbody>${rows}</tbody><tfoot><tr><td colspan="6" class="r">TỔNG CỘNG</td><td class="r">${fmt(sum)}</td></tr></tfoot></table>`:''}
+    ${rows?`<table class="dt"><thead><tr><th style="width:26px">STT</th><th style="width:78px">Thời điểm</th><th style="width:110px">Số biên bản</th><th>Hành vi vi phạm</th><th style="width:30px">Lần</th><th style="width:120px">Chế tài</th><th style="width:70px">Phạt (đ)</th></tr></thead><tbody>${rows}</tbody><tfoot><tr><td colspan="6" class="r">TỔNG CỘNG${sumOut?' (KHẤU TRỪ)':''}</td><td class="r">${fmt(sum)}</td></tr></tfoot></table>${sumOut?`<div style="font-size:9.5px;color:#666;margin-top:4px">(*) Lỗi ngoài khung chế tài HĐ, không khấu trừ vào phí dịch vụ — ghi nhận để Quý Công ty chấn chỉnh.</div>`:''}`:''}
     ${n.body?`<p style="margin-top:8px">${nl2br(n.body)}</p>`:''}
     <p style="margin-top:8px">Để bảo đảm chất lượng dịch vụ theo cam kết tại Hợp đồng, Ban Quản lý Tòa nhà đề nghị Quý Công ty:</p>
     <ol style="margin:0 0 8px 18px;padding:0">${reqs.map(x=>`<li style="margin-bottom:4px">${x}</li>`).join('')}</ol>
@@ -1591,20 +1609,37 @@ async function switchContract(b, s){
 function renderLineBox(){
   const d=CUR.draft; const c=getContract(d.contractKey); const ed=canEdit(d); const box=$('#lineBox'); if(!box) return;
   if(!CUR.lineEdit) CUR.lineEdit={idx:-1, line:emptyLine()};
-  const L=CUR.lineEdit.line; const item=(c.items||[]).find(i=>i.code===L.code);
-  const opts=(c.items||[]).map(i=>`<option value="${esc(i.code)}" ${L.code===i.code?'selected':''}>${esc(i.code)} – ${esc(i.title.length>110?i.title.slice(0,108)+'…':i.title)}</option>`).join('');
+  const L=CUR.lineEdit.line; const isOth=!!L.other;
+  const item=isOth?null:(c.items||[]).find(i=>i.code===L.code);
+  const hasItems=!!(c.items||[]).length;
+  const opts=(c.items||[]).map(i=>`<option value="${esc(i.code)}" ${!isOth&&L.code===i.code?'selected':''}>${esc(i.code)} – ${esc(i.title.length>110?i.title.slice(0,108)+'…':i.title)}</option>`).join('');
+  const othOpt=`<option value="__OTHER__" ${isOth?'selected':''}>➕ Lỗi khác – ngoài khung chế tài HĐ (tự nhập)</option>`;
+  const upto=CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length;
   let editor='';
-  if(ed && (c.items||[]).length){
-    const lvls=item?item.levels:[];
-    const lvl=item?levelOf(item,L.level):null;
-    const rng=item?amountRange(c,item,L):null;
-    const needAsset = lvl && lvl.base==='asset';
-    const pctAdj = lvl && lvl.pct!=null && lvl.pctMax!=null;
-    editor=`
-      <input id="lnSearch" placeholder="Tìm nhanh lỗi: ngủ, hút thuốc, đồng phục, camera, thiếu nhân sự…" style="margin-bottom:8px">
-      <label class="f">Hạng mục vi phạm theo hợp đồng <span class="req">*</span></label>
-      <select id="lnItem"><option value="">— Chọn lỗi vi phạm —</option>${opts}</select>
-      ${item?`
+  if(ed && !c.missing){
+    let form='';
+    if(isOth){
+      form=`
+      <div class="flag">${ic('info')}<div>Lỗi không có trong phụ lục chế tài của HĐ. BQL tự ghi tên lỗi và số tiền (để <b>0đ</b> nếu chỉ nhắc nhở/cảnh cáo). ${isAdmin()?'Anh tick <b>Tính vào khấu trừ</b> nếu tiền phạt này được trừ vào phí dịch vụ tháng.':'Quản lý vận hành sẽ quyết định có khấu trừ vào phí dịch vụ hay không khi duyệt.'}</div></div>
+      <div class="grid2" style="margin-top:12px">
+        <div><label class="f">Nhóm lỗi <span class="req">*</span></label><select id="lnGroup">${OTHER_GROUPS.map(g=>`<option ${L.group===g?'selected':''}>${esc(g)}</option>`).join('')}</select><div class="hint">Dùng để đếm tái phạm trên dashboard</div></div>
+        <div><label class="f">Lần vi phạm</label><input type="number" id="lnLevel" min="1" value="${L.level||1}"><div class="suggest" id="lnSuggest"></div></div>
+      </div>
+      <div style="margin-top:12px"><label class="f">Tên lỗi vi phạm <span class="req">*</span></label><input id="lnTitle" value="${esc(L.title||'')}" placeholder="VD: Nhân viên không bàn giao ca đúng quy trình, để khu vực trực không người…"></div>
+      <div style="margin-top:12px"><label class="f">Căn cứ xử lý</label><input id="lnRef" value="${esc(L.ref||'')}" placeholder="${esc(OTHER_REF)}"></div>
+      <div class="grid3" style="margin-top:12px">
+        <div><label class="f">Số lượng</label><input type="number" id="lnQty" min="1" value="${L.qty||1}"></div>
+        <div><label class="f">Số tiền phạt (đ)</label><input type="number" id="lnAmt" min="0" value="${L.amount||0}" style="font-weight:700;color:var(--aub)"><div class="hint">0đ = chỉ nhắc nhở/cảnh cáo</div></div>
+        <div><label class="f">Bồi thường (đ)</label><input type="number" id="lnComp" value="${L.comp||''}" placeholder="Nếu có"></div>
+      </div>
+      <div style="margin-top:12px">${isAdmin()?`<label class="ddchk" style="font-size:12px"><input type="checkbox" id="lnDeduct" ${L.deduct?'checked':''}> <b>Tính vào khấu trừ phí dịch vụ tháng</b></label>`:`<div class="hint" style="margin:0">Khấu trừ phí dịch vụ: <b>${L.deduct?'Có (admin đã chọn)':'Chờ admin quyết định khi duyệt'}</b></div>`}</div>
+      <div style="margin-top:12px"><label class="f">Hình thức xử lý</label><input id="lnAct" value="${esc(L.action||'')}" placeholder="Nhắc nhở / Cảnh cáo bằng văn bản / Phạt tiền / Yêu cầu thay nhân sự…"></div>`;
+    } else if(item){
+      const lvls=item.levels;
+      const lvl=levelOf(item,L.level);
+      const needAsset = lvl && lvl.base==='asset';
+      const pctAdj = lvl && lvl.pct!=null && lvl.pctMax!=null;
+      form=`
       <div class="hint">${esc(item.ref||'')}</div>
       <div style="margin-top:12px"><label class="f">Lần vi phạm</label><div class="levelpills">${lvls.map((x,i)=>`<span class="lp ${L.level===i+1?'on':''}" data-lv="${i+1}" title="${esc(x.t)}">Lần ${i+1}${i===lvls.length-1&&lvls.length>1?'+':''}</span>`).join('')}${lvls.length===1?`<span class="hint" style="margin:3px 0 0 4px">Mức phạt cố định mọi lần</span>`:''}</div><div class="suggest" id="lnSuggest"></div></div>
       <div class="grid3" style="margin-top:12px">
@@ -1614,51 +1649,83 @@ function renderLineBox(){
         <div><label class="f">Số tiền phạt (đ)</label><input type="number" id="lnAmt" value="${L.amount||0}" style="font-weight:700;color:var(--aub)"><div class="hint" id="lnAmtHint"></div></div>
         <div><label class="f">Bồi thường (đ)</label><input type="number" id="lnComp" value="${L.comp||''}" placeholder="${item.comp?'Nếu có thiệt hại':'Nếu có'}"></div>
       </div>
-      <div style="margin-top:12px"><label class="f">Hình thức xử lý (theo HĐ, có thể sửa)</label><input id="lnAct" value="${esc(L.action||'')}"></div>
-      <div style="margin-top:12px"><label class="f">Diễn giải hành vi tại hiện trường</label><textarea id="lnDet" rows="2" placeholder="Thời gian, ca trực, hiện trạng ghi nhận qua tuần tra/camera…">${esc(L.detail||'')}</textarea></div>
+      <div style="margin-top:12px"><label class="f">Hình thức xử lý (theo HĐ, có thể sửa)</label><input id="lnAct" value="${esc(L.action||'')}"></div>`;
+    }
+    editor=`
+      ${!hasItems?`<div class="flag bad" style="margin:0 0 10px">${ic('alert')}<div>Hợp đồng này chưa có danh mục lỗi — có thể ghi nhận bằng <b>Lỗi khác</b>.</div></div>`:''}
+      ${hasItems?`<input id="lnSearch" placeholder="Tìm nhanh lỗi: ngủ, hút thuốc, đồng phục, camera, thiếu nhân sự…" style="margin-bottom:8px">`:''}
+      <label class="f">Hạng mục vi phạm <span class="req">*</span></label>
+      <select id="lnItem"><option value="">— Chọn lỗi vi phạm —</option>${hasItems?`<optgroup label="Theo phụ lục chế tài hợp đồng">${opts}</optgroup>`:''}<optgroup label="Ngoài khung chế tài hợp đồng">${othOpt}</optgroup></select>
+      <div class="hint" id="lnNoHit" style="display:none">Không thấy lỗi phù hợp trong hợp đồng? Chọn <b>➕ Lỗi khác</b> ở cuối danh sách.</div>
+      ${form}
+      ${form?`<div style="margin-top:12px"><label class="f">Diễn giải hành vi tại hiện trường</label><textarea id="lnDet" rows="2" placeholder="Thời gian, ca trực, hiện trạng ghi nhận qua tuần tra/camera…">${esc(L.detail||'')}</textarea></div>
       <div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn-p" id="lnAdd" style="flex:1">${ic(CUR.lineEdit.idx>=0?'check':'plus')}${CUR.lineEdit.idx>=0?'Cập nhật lỗi này':'Đưa lỗi này vào biên bản'}</button>${CUR.lineEdit.idx>=0?`<button class="btn btn-o" id="lnCancel">Hủy sửa</button>`:''}</div>`:''}`;
-  } else if(!(c.items||[]).length){
-    editor=`<div class="flag bad">${ic('alert')}<div>Hợp đồng này chưa có danh mục lỗi.</div></div>`;
   }
   const t=recTotals(d);
-  const list = d.lines.length ? `<div class="line-list">${d.lines.map((l,i)=>`<div class="lineitem"><div><div class="t">${esc(l.code)} · ${esc(l.title)}</div><div class="m">Lần ${l.level} · SL ${l.qty} · ${esc(l.action)}${l.detail?' — '+esc(l.detail.slice(0,90)):''}</div></div><div><div class="amt">${fmtd(l.amount)}</div>${l.comp?`<div class="m" style="text-align:right">+ BT ${fmtd(l.comp)}</div>`:''}</div>${ed?`<div class="acts"><button class="btn btn-g btn-sm" data-ed="${i}" title="Sửa">${ic('edit')}</button><button class="btn btn-g btn-sm" data-rm="${i}" title="Xóa">${ic('trash')}</button></div>`:''}</div>`).join('')}</div>
-    <div class="totalbar"><span>${d.lines.length} lỗi · Tổng phạt${t.comp?' + bồi thường':''}</span><b>${fmtd(t.fine+t.comp)}</b></div>` : `<div class="hint" style="margin-top:10px">Chưa có lỗi nào trong biên bản.</div>`;
+  const list = d.lines.length ? `<div class="line-list">${d.lines.map((l,i)=>`<div class="lineitem ${l.other?'oth':''}"><div><div class="t">${l.other?`<span class="tag-oth">NGOÀI HĐ</span>${esc(l.group||'Khác')} · `:esc(l.code)+' · '}${esc(l.title)}</div><div class="m">Lần ${l.level} · SL ${l.qty} · ${esc(l.action)}${l.detail?' — '+esc(l.detail.slice(0,90)):''}</div></div><div><div class="amt">${fmtd(l.amount)}</div>${l.comp?`<div class="m" style="text-align:right">+ BT ${fmtd(l.comp)}</div>`:''}${l.other?(ed&&isAdmin()?`<div style="text-align:right;margin-top:2px"><label class="ddchk" title="Tính tiền phạt lỗi này vào khấu trừ phí dịch vụ tháng"><input type="checkbox" data-dd="${i}" ${l.deduct?'checked':''}>Khấu trừ</label></div>`:`<div class="m" style="text-align:right">${otherNote(l,d)}</div>`):''}</div>${ed?`<div class="acts"><button class="btn btn-g btn-sm" data-ed="${i}" title="Sửa">${ic('edit')}</button><button class="btn btn-g btn-sm" data-rm="${i}" title="Xóa">${ic('trash')}</button></div>`:''}</div>`).join('')}</div>
+    <div class="totalbar"><span>${d.lines.length} lỗi · Tổng phạt${t.comp?' + bồi thường':''}${t.nonDeduct?`<div style="font-size:11px;font-weight:400;opacity:.85">Khấu trừ phí DV: ${fmtd(t.deduct+t.comp)} · ${d.status==='approved'?'không khấu trừ':'chờ admin quyết định'}: ${fmtd(t.nonDeduct)}</div>`:''}</span><b>${fmtd(t.fine+t.comp)}</b></div>` : `<div class="hint" style="margin-top:10px">Chưa có lỗi nào trong biên bản.</div>`;
   box.innerHTML=editor+list;
 
   if(!ed) return;
-  const sel=$('#lnItem');
-  if($('#lnSearch')) $('#lnSearch').oninput=e=>{ const q=e.target.value.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,''); $$('option',sel).forEach(o=>{ if(!o.value) return; const tx=o.textContent.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,''); o.hidden = q && !tx.includes(q); }); const first=$$('option',sel).find(o=>o.value&&!o.hidden); if(q&&first&&!L.code){ /* no auto-pick */ } };
-  if(sel) sel.onchange=()=>{ const nl=emptyLine(); nl.code=sel.value; if(nl.code){ const it=c.items.find(i=>i.code===nl.code); nl.title=it.title; nl.ref=it.ref; nl.level=Math.min(priorCount(d,nl.code, CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length)+1, it.levels.length); recalcLine(nl); } nl.detail=L.detail; CUR.lineEdit.line=nl; renderLineBox(); };
-  if(!item) return;
-  $$('.lp',box).forEach(p=>p.onclick=()=>{ L.level=+p.dataset.lv; L._auto=true; L._autoAction=true; recalcLine(L); renderLineBox(); });
+  $$('[data-dd]',box).forEach(cb=>cb.onchange=()=>{ d.lines[+cb.dataset.dd].deduct=cb.checked; CUR.dirty=true; renderLineBox(); refreshPreview(); });
+  $$('[data-rm]',box).forEach(b=>b.onclick=()=>{ d.lines.splice(+b.dataset.rm,1); CUR.lineEdit=null; CUR.dirty=true; renderLineBox(); refreshPreview(); });
+  $$('[data-ed]',box).forEach(b=>b.onclick=()=>{ const i=+b.dataset.ed; CUR.lineEdit={idx:i, line:{...d.lines[i], _auto:d.lines[i].amount===d.lines[i].stdAmount, _autoAction:false}}; renderLineBox(); $('#lineBox').scrollIntoView({behavior:'smooth', block:'start'}); });
+  const sel=$('#lnItem'); if(!sel) return;
+  if($('#lnSearch')) $('#lnSearch').oninput=e=>{ const q=e.target.value.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,''); let hit=0; $$('option',sel).forEach(o=>{ if(!o.value||o.value==='__OTHER__') return; const tx=o.textContent.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,''); o.hidden = !!q && !tx.includes(q); if(!o.hidden) hit++; }); const nh=$('#lnNoHit'); if(nh) nh.style.display=q&&!hit?'block':'none'; };
+  sel.onchange=()=>{
+    const nl=emptyLine();
+    if(sel.value==='__OTHER__'){
+      nl.other=true; nl.code=OTHER_CODE; nl.group=L.other?L.group:OTHER_GROUPS[0]; nl.title=L.other?L.title:''; nl.ref=OTHER_REF; nl.deduct=false; nl.action='';
+      nl.level=priorCount(d, lineKey(nl), upto)+1;
+    } else if(sel.value){
+      nl.code=sel.value; const it=c.items.find(i=>i.code===nl.code); nl.title=it.title; nl.ref=it.ref; nl.level=Math.min(priorCount(d,nl.code,upto)+1, it.levels.length); recalcLine(nl);
+    }
+    nl.detail=L.detail; CUR.lineEdit.line=nl; renderLineBox();
+  };
   const bind=(id,k,num,after)=>{ const el=$('#'+id); if(el) el.oninput=()=>{ L[k]=num?(el.value===''?null:Number(el.value)):el.value; if(after) after(); }; };
-  bind('lnQty','qty',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
-  bind('lnAsset','assetValue',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
-  bind('lnPct','pctUsed',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
-  bind('lnAmt','amount',true,()=>{ L._auto=false; amtHint(); });
   bind('lnComp','comp',true);
-  bind('lnAct','action',false,()=>{ L._autoAction=false; });
   bind('lnDet','detail',false);
-  function amtHint(){ const h=$('#lnAmtHint'); if(!h) return; const std=contractAmount(c,item,L); const r=amountRange(c,item,L);
-    if(r){ h.textContent=`Khung HĐ: ${fmt(r[0])}${r[1]!=null?' – '+fmt(r[1]):' trở lên'}`; h.style.color=(L.amount<r[0]||(r[1]!=null&&L.amount>r[1]))?'var(--bad)':''; }
-    else if(Number(L.amount)!==std){ h.textContent=`Đã điều chỉnh (HĐ: ${fmt(std)})`; h.style.color='var(--bad)'; } else { h.textContent='Theo đúng hợp đồng'; h.style.color='var(--ok)'; } }
-  amtHint(); refreshLineSuggest();
-  $('#lnAdd').onclick=()=>{
-    if(!L.code) return toast('Chọn lỗi vi phạm.', true);
-    if(!(L.qty>=1)) L.qty=1;
-    if(L.amount==null||isNaN(L.amount)) L.amount=0;
-    const clean={code:L.code, title:item.title, ref:item.ref||'', level:L.level, qty:L.qty, amount:Number(L.amount)||0, stdAmount:contractAmount(c,item,L), action:L.action||'', detail:L.detail||'', comp:Number(L.comp)||0, assetValue:Number(L.assetValue)||0, pctUsed:L.pctUsed};
+  if(isOth){
+    const g=$('#lnGroup'); if(g) g.onchange=()=>{ L.group=g.value; L.level=priorCount(d, lineKey(L), upto)+1; const lv=$('#lnLevel'); if(lv) lv.value=L.level; refreshLineSuggest(); };
+    bind('lnTitle','title',false); bind('lnRef','ref',false); bind('lnAct','action',false);
+    bind('lnLevel','level',true); bind('lnQty','qty',true); bind('lnAmt','amount',true);
+    const dc=$('#lnDeduct'); if(dc) dc.onchange=()=>{ L.deduct=dc.checked; };
+    refreshLineSuggest();
+    $('#lnAdd').onclick=()=>{
+      const title=String(L.title||'').trim(); if(!title) return toast('Nhập tên lỗi vi phạm.', true);
+      const amount=Math.max(0, Number(L.amount)||0);
+      const clean={other:true, code:OTHER_CODE, group:L.group||OTHER_GROUPS[0], title, ref:String(L.ref||'').trim()||OTHER_REF, level:Math.max(1, parseInt(L.level,10)||1), qty:Math.max(1, parseInt(L.qty,10)||1), amount, stdAmount:null, action:String(L.action||'').trim()||(amount?'Phạt '+fmtd(amount):'Nhắc nhở'), detail:L.detail||'', comp:Number(L.comp)||0, deduct:!!L.deduct};
+      commitLine(clean);
+    };
+  } else if(item){
+    $$('.lp',box).forEach(p=>p.onclick=()=>{ L.level=+p.dataset.lv; L._auto=true; L._autoAction=true; recalcLine(L); renderLineBox(); });
+    bind('lnQty','qty',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
+    bind('lnAsset','assetValue',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
+    bind('lnPct','pctUsed',true,()=>{ L._auto=true; recalcLine(L); $('#lnAmt').value=L.amount; amtHint(); });
+    bind('lnAmt','amount',true,()=>{ L._auto=false; amtHint(); });
+    bind('lnAct','action',false,()=>{ L._autoAction=false; });
+    function amtHint(){ const h=$('#lnAmtHint'); if(!h) return; const std=contractAmount(c,item,L); const r=amountRange(c,item,L);
+      if(r){ h.textContent=`Khung HĐ: ${fmt(r[0])}${r[1]!=null?' – '+fmt(r[1]):' trở lên'}`; h.style.color=(L.amount<r[0]||(r[1]!=null&&L.amount>r[1]))?'var(--bad)':''; }
+      else if(Number(L.amount)!==std){ h.textContent=`Đã điều chỉnh (HĐ: ${fmt(std)})`; h.style.color='var(--bad)'; } else { h.textContent='Theo đúng hợp đồng'; h.style.color='var(--ok)'; } }
+    amtHint(); refreshLineSuggest();
+    $('#lnAdd').onclick=()=>{
+      if(!(L.qty>=1)) L.qty=1;
+      if(L.amount==null||isNaN(L.amount)) L.amount=0;
+      const clean={code:L.code, title:item.title, ref:item.ref||'', level:L.level, qty:L.qty, amount:Number(L.amount)||0, stdAmount:contractAmount(c,item,L), action:L.action||'', detail:L.detail||'', comp:Number(L.comp)||0, assetValue:Number(L.assetValue)||0, pctUsed:L.pctUsed};
+      commitLine(clean);
+    };
+  }
+  if($('#lnCancel')) $('#lnCancel').onclick=()=>{ CUR.lineEdit=null; renderLineBox(); };
+  function commitLine(clean){
     if(CUR.lineEdit.idx>=0) d.lines[CUR.lineEdit.idx]=clean; else d.lines.push(clean);
     CUR.lineEdit=null; CUR.dirty=true;
     if(!d.remedy) { d.remedy=suggestRemedy(d); const rt=$('[data-k=remedy]'); if(rt) rt.value=d.remedy; }
     if(!d.remedyDeadline){ d.remedyDeadline=addDays(d.dateTime, c.remedyDays||3); const rd=$('[data-k=remedyDeadline]'); if(rd) rd.value=d.remedyDeadline; }
     renderLineBox(); refreshPreview();
-  };
-  if($('#lnCancel')) $('#lnCancel').onclick=()=>{ CUR.lineEdit=null; renderLineBox(); };
-  $$('[data-rm]',box).forEach(b=>b.onclick=()=>{ d.lines.splice(+b.dataset.rm,1); CUR.lineEdit=null; CUR.dirty=true; renderLineBox(); refreshPreview(); });
-  $$('[data-ed]',box).forEach(b=>b.onclick=()=>{ const i=+b.dataset.ed; CUR.lineEdit={idx:i, line:{...d.lines[i], _auto:d.lines[i].amount===d.lines[i].stdAmount, _autoAction:false}}; renderLineBox(); $('#lineBox').scrollIntoView({behavior:'smooth', block:'start'}); });
+  }
 }
 function recalcLine(L){
+  if(L.other) return;
   const d=CUR.draft; const c=getContract(d.contractKey); const item=(c.items||[]).find(i=>i.code===L.code); if(!item) return;
   const lvl=levelOf(item,L.level);
   if(L._auto!==false) L.amount=contractAmount(c,item,L);
@@ -1666,9 +1733,11 @@ function recalcLine(L){
 }
 function refreshLineSuggest(){
   const el=$('#lnSuggest'); if(!el||!CUR.lineEdit) return; const L=CUR.lineEdit.line; const d=CUR.draft; if(!L.code){ el.textContent=''; return; }
-  const n=priorCount(d, L.code, CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length);
-  const c=getContract(d.contractKey); const it=c.items.find(i=>i.code===L.code);
-  el.textContent = n ? `Đã có ${n} lần vi phạm lỗi này ${c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng '+periodLabel(periodOf(d.dateTime))} → gợi ý: Lần ${Math.min(n+1,it.levels.length)}${n+1>it.levels.length?'+':''}` : `Lần đầu vi phạm lỗi này ${c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng'}.`;
+  const n=priorCount(d, lineKey(L), CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length);
+  const c=getContract(d.contractKey); const per=c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng '+periodLabel(periodOf(d.dateTime));
+  if(L.other){ el.textContent = n ? `Đã có ${n} lỗi khác nhóm "${L.group}" ${per} → gợi ý: Lần ${n+1}` : `Lần đầu có lỗi nhóm "${L.group}" ${per}.`; return; }
+  const it=c.items.find(i=>i.code===L.code);
+  el.textContent = n ? `Đã có ${n} lần vi phạm lỗi này ${per} → gợi ý: Lần ${Math.min(n+1,it.levels.length)}${n+1>it.levels.length?'+':''}` : `Lần đầu vi phạm lỗi này ${c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng'}.`;
 }
 
 /* ---- photos ---- */
@@ -1744,14 +1813,17 @@ async function saveDraft(status){
   if(status==='draft' && !canEdit(d)) return toast('Không thể chỉnh sửa biên bản này.', true);
   const errs=validateDraft(d, strict); if(errs.length) return toast(errs.join(' '), true);
   if(status==='approved'){
-    const over=d.lines.filter(l=>Number(l.amount)!==Number(l.stdAmount));
-    if(over.length && !(await confirmBox('Duyệt biên bản', `Có ${over.length} lỗi có số tiền khác mức hợp đồng. Vẫn duyệt thành chính thức?`, 'Duyệt'))) return;
+    const over=d.lines.filter(l=>!l.other && Number(l.amount)!==Number(l.stdAmount));
+    const oth=d.lines.filter(l=>l.other); const msgs=[];
+    if(over.length) msgs.push(`Có ${over.length} lỗi có số tiền khác mức hợp đồng.`);
+    if(oth.length){ const k=oth.filter(l=>l.deduct).length; msgs.push(`Có ${oth.length} lỗi ngoài khung chế tài HĐ: <b>${k} lỗi tính khấu trừ</b>, <b>${oth.length-k} lỗi không khấu trừ</b> (đổi bằng ô tick “Khấu trừ” ở từng lỗi).`); }
+    if(msgs.length && !(await confirmBox('Duyệt biên bản', msgs.join('<br>')+'<br>Vẫn duyệt thành chính thức?', 'Duyệt'))) return;
   }
   busy(true,'Đang lưu…');
   const prevSnapshot={no:d.no, status:d.status, submittedBy:d.submittedBy, submittedAt:d.submittedAt, approvedBy:d.approvedBy, approvedAt:d.approvedAt, reviewNote:d.reviewNote, createdAt:d.createdAt, photoCount:d.photoCount};
   try{
     if(!d.no) d.no=nextRecordNo(d);
-    const t=recTotals(d); d.totalFine=t.fine; d.totalComp=t.comp;
+    const t=recTotals(d); d.totalFine=t.fine; d.totalComp=t.comp; d.totalDeduct=t.deduct;
     const previousStatus=d.status;
     d.status=status; d.photoCount=CUR.draftPhotos.length;
     if(!d.createdAt) d.createdAt=new Date().toISOString();
@@ -1806,7 +1878,7 @@ async function rejectDraft(){
   busy(true,'Đang lưu quyết định…');
   const snap={status:d.status, reviewNote:d.reviewNote, rejectedBy:d.rejectedBy, rejectedAt:d.rejectedAt};
   try{
-    const t=recTotals(d); d.totalFine=t.fine; d.totalComp=t.comp;
+    const t=recTotals(d); d.totalFine=t.fine; d.totalComp=t.comp; d.totalDeduct=t.deduct;
     d.status='rejected'; d.reviewNote=reason; d.rejectedBy=CUR.user.name; d.rejectedAt=new Date().toISOString();
     d.photoCount=CUR.draftPhotos.length;
     await STORE.savePhotos(d.id,d.building,CUR.draftPhotos,CUR.prevPhotoCount);
@@ -2000,10 +2072,10 @@ function viewDash(v){
   const byC=sums.map(s=>({k:s.c.building+'_'+s.c.service, name:`${BUILDINGS[s.c.building].name} · ${SERVICES[s.c.service].name}`, v:s.total, n:s.approved.length})).sort((a,b)=>b.v-a.v);
   const mxC=Math.max(1,...byC.map(x=>x.v));
   // tái phạm
-  const rep={}; recsM.forEach(r=>(r.lines||[]).forEach(l=>{ const k=r.contractKey+'|'+l.code; rep[k]=rep[k]||{k:r.contractKey, code:l.code, title:l.title, n:0, maxLv:0, amt:0}; rep[k].n++; rep[k].maxLv=Math.max(rep[k].maxLv,l.level||1); rep[k].amt+=Number(l.amount)||0; }));
+  const rep={}; recsM.forEach(r=>(r.lines||[]).forEach(l=>{ const k=r.contractKey+'|'+lineKey(l); rep[k]=rep[k]||{k:r.contractKey, code:l.code, title:lineLabel(l), n:0, maxLv:0, amt:0}; rep[k].n++; rep[k].maxLv=Math.max(rep[k].maxLv,l.level||1); rep[k].amt+=Number(l.amount)||0; }));
   const repeats=Object.values(rep).filter(x=>x.n>=2).sort((a,b)=>b.n-a.n);
   // top lỗi 6 tháng
-  const top={}; DB.records.filter(r=>r.status==='approved'&&months.includes(periodOf(r.dateTime))&&keys.includes(r.contractKey)).forEach(r=>(r.lines||[]).forEach(l=>{ const k=r.service+'|'+l.title; top[k]=top[k]||{s:r.service,title:l.title,n:0,amt:0}; top[k].n++; top[k].amt+=Number(l.amount)||0; }));
+  const top={}; DB.records.filter(r=>r.status==='approved'&&months.includes(periodOf(r.dateTime))&&keys.includes(r.contractKey)).forEach(r=>(r.lines||[]).forEach(l=>{ const k=r.service+'|'+lineLabel(l); top[k]=top[k]||{s:r.service,title:lineLabel(l),n:0,amt:0}; top[k].n++; top[k].amt+=Number(l.amount)||0; }));
   const tops=Object.values(top).sort((a,b)=>b.n-a.n).slice(0,8);
   const expired=keys.map(getContract).filter(c=>contractExpired(c));
   v.innerHTML=pageHead('Theo dõi tái phạm','Dashboard chế tài', isAdmin()?'Toàn danh mục Non-CBD':'Tòa nhà '+esc(BUILDINGS[CUR.user.building].name), `<input type="month" id="dP" value="${P}">`)+`
@@ -2174,15 +2246,15 @@ function signature(){ return `\nTrân trọng,\n${CUR.user.name}\n${isAdmin()?'Q
 function emailForRecord(r){
   const c=getContract(r.contractKey); const b=BUILDINGS[r.building]; const t=recTotals(r);
   const subject=`[${b.name}] Biên bản vi phạm ${r.no||''} – ${SERVICES[r.service].full} – ${dDMY(r.dateTime)}`;
-  const lines=(r.lines||[]).map((l,i)=>`  ${i+1}. ${l.title} (lần ${l.level}, SL ${l.qty}): ${l.action}${l.amount?` – ${fmtd(l.amount)}`:''}${l.comp?`; bồi thường ${fmtd(l.comp)}`:''}`).join('\n');
+  const lines=(r.lines||[]).map((l,i)=>`  ${i+1}. ${l.other?'[Lỗi ngoài khung HĐ – '+(l.group||'Khác')+'] ':''}${l.title} (lần ${l.level}, SL ${l.qty}): ${l.action}${l.amount?` – ${fmtd(l.amount)}`:''}${l.other&&l.amount?` (${otherNote(l,r).toLowerCase()})`:''}${l.comp?`; bồi thường ${fmtd(l.comp)}`:''}`).join('\n');
   const body=`Kính gửi: ${c.partyB.name||'Quý Công ty'}${c.partyB.rep?`\nĐại diện: ${c.partyB.rep} – ${c.partyB.repRole}`:''}
 
 Căn cứ Hợp đồng dịch vụ số ${c.contractNo}${c.appendix?` và ${c.appendix}`:''}, Ban Quản lý Tòa nhà ${b.name} gửi Quý Công ty biên bản ghi nhận vi phạm số ${r.no||'(nháp)'} lập lúc ${tHM(r.dateTime)} ngày ${dDMY(r.dateTime)} tại ${r.location||'tòa nhà'}${r.violator?`, nhân sự vi phạm: ${r.violator}`:''}.
 
-Nội dung vi phạm và chế tài theo hợp đồng:
+Nội dung vi phạm và chế tài${(r.lines||[]).some(l=>l.other)?' (theo hợp đồng và nội quy/SOP vận hành)':' theo hợp đồng'}:
 ${lines}
 
-Tổng tiền phạt${t.comp?' và bồi thường':''}: ${fmtd(t.fine+t.comp)} (${numToWords(t.fine+t.comp).toLowerCase()}), khấu trừ vào phí dịch vụ tháng ${periodLabel(periodOf(r.dateTime))}.
+Tổng ${t.nonDeduct?'khấu trừ':'tiền phạt'}${t.comp?' và bồi thường':''}: ${fmtd(t.deduct+t.comp)} (${numToWords(t.deduct+t.comp).toLowerCase()})${t.nonDeduct?` (không gồm ${fmtd(t.nonDeduct)} tiền phạt lỗi ngoài khung HĐ không khấu trừ)`:''}, khấu trừ vào phí dịch vụ tháng ${periodLabel(periodOf(r.dateTime))}.
 
 Yêu cầu khắc phục: ${r.remedy||'Bên B chấn chỉnh nhân sự và báo cáo kết quả khắc phục bằng văn bản.'}${r.remedyDeadline?`\nThời hạn hoàn thành: trước ngày ${dDMY(r.remedyDeadline)}.`:''}
 
@@ -2193,7 +2265,7 @@ ${signature()}`;
 function emailForNotice(n){
   const c=getContract(n.contractKey); const b=BUILDINGS[c.building]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
   const recs=(n.recordIds||[]).map(id=>DB.records.find(r=>r.id===id)).filter(Boolean);
-  const sum=recs.reduce((s,r)=>s+recTotals(r).fine,0);
+  const sum=recs.reduce((s,r)=>s+recTotals(r).deduct,0);
   const subject=`[${b.name}] ${n.subject||T.subject}${n.no?` – Số ${n.no}`:''}`;
   const body=`Kính gửi: ${c.partyB.name||'Quý Công ty'}
 
