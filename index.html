@@ -958,11 +958,134 @@ async function migrateLegacy(){
 /* =====================================================================
    BUSINESS LOGIC
    ===================================================================== */
+/* Trường quản trị trong bản ghi hợp đồng — không tính là "đã chỉnh sửa nội dung HĐ" */
+const CT_META=new Set(['id','building','service','appendices','grants','updatedAt','updatedBy','createdAt','createdBy','deleted','rev','_v']);
 function getContract(key){
   const saved = DB.contracts[key];
   const seed = CONTRACT_SEED[key];
-  if(saved) return {...seed, ...saved, _edited:true};
+  if(saved){ const o={...seed, ...saved}; o._edited=Object.keys(saved).some(k=>!CT_META.has(k)); return o; }
   return seed ? {...seed} : null;
+}
+const safeUrl = u => /^https?:\/\/[^\s"'<>]+$/i.test(String(u||''));
+const todayLocal = () => nowLocal().slice(0,10);
+const periodEnd = p => { const y=+p.slice(0,4), m=+p.slice(5,7); return `${p}-${pad(new Date(y, m, 0).getDate())}`; };
+
+/* =====================================================================
+   PHỤ LỤC / HỢP ĐỒNG DỊCH VỤ LIÊN QUAN
+   - Lưu trong bản ghi hợp đồng (c.appendices) — chỉ admin ghi được trên máy chủ.
+   - BQL được cấp quyền (c.grants.appendix) gửi ĐỀ XUẤT phụ lục; admin duyệt mới áp dụng.
+   - Điều khoản chế tài được đồng bộ theo NGÀY HIỆU LỰC: biên bản ngày nào dùng
+     danh mục lỗi, mức phạt, phí DV… đang có hiệu lực vào ngày đó.
+   ===================================================================== */
+const APX_KIND={appendix:'Phụ lục', contract:'Hợp đồng dịch vụ liên quan'};
+function apxLabel(a){ return `${a.kind==='contract'?'Hợp đồng dịch vụ':'Phụ lục'} số ${a.no||'…'}${a.signDate?' ký ngày '+dDMY(a.signDate):''}`; }
+function apxActiveOn(a, date){ return a && a.status!=='void' && (!a.effectiveFrom || a.effectiveFrom<=date) && (!a.effectiveTo || date<=a.effectiveTo); }
+function apxState(a, date){
+  date=date||todayLocal();
+  if(a.status==='void') return {k:'void', t:'Đã hủy hiệu lực', cls:'s-rejected'};
+  if(a.effectiveFrom && a.effectiveFrom>date) return {k:'future', t:'Hiệu lực từ '+dDMY(a.effectiveFrom), cls:'s-pending'};
+  if(a.effectiveTo && date>a.effectiveTo) return {k:'expired', t:'Hết hiệu lực '+dDMY(a.effectiveTo), cls:'s-draft'};
+  return {k:'active', t:'Đang áp dụng', cls:'s-approved'};
+}
+/** Hợp đồng đã cộng các phụ lục/HĐ liên quan có hiệu lực tại ngày dateISO (mặc định: hôm nay) */
+function getContractAt(key, dateISO){
+  const c=getContract(key); if(!c) return c;
+  const date=String(dateISO||todayLocal()).slice(0,10);
+  const list=(c.appendices||[]).filter(a=>apxActiveOn(a,date))
+    .sort((x,y)=>(x.effectiveFrom||x.signDate||'').localeCompare(y.effectiveFrom||y.signDate||'') || (x.signDate||'').localeCompare(y.signDate||''));
+  c._applied=[];
+  if(!list.length) return c;
+  c.items=(c.items||[]).map(x=>({...x}));
+  c.clauses={...(c.clauses||{})};
+  c.partyB={...(c.partyB||{})};
+  list.forEach(a=>{
+    const tag=apxLabel(a).replace(/ ký ngày.*$/,'');
+    const its=(a.items||[]).map(x=>({...JSON.parse(JSON.stringify(x)), ref:x.ref||`${tag} – STT ${x.code}`, _apx:a.id}));
+    if(a.mode==='replace'){ if(its.length) c.items=its; }
+    else{
+      const rm=new Set((a.removeCodes||[]).map(x=>String(x).trim()).filter(Boolean));
+      if(rm.size) c.items=c.items.filter(x=>!rm.has(String(x.code)));
+      its.forEach(x=>{ const i=c.items.findIndex(y=>String(y.code)===String(x.code)); if(i>=0) c.items[i]=x; else c.items.push(x); });
+    }
+    const o=a.overrides||{};
+    ['monthlyFee','contractValue','capPct','remedyDays'].forEach(k=>{ if(o[k]!=null && o[k]!=='' && !isNaN(Number(o[k]))) c[k]=Number(o[k]); });
+    ['feeNote','termFrom','termTo','penaltyRef','appendix','contractNo','contractDate','offensePeriod'].forEach(k=>{ if(o[k]) c[k]=o[k]; });
+    Object.entries(o.clauses||{}).forEach(([k,v])=>{ if(v) c.clauses[k]=v; });
+    Object.entries(o.partyB||{}).forEach(([k,v])=>{ if(v) c.partyB[k]=v; });
+    if((a.tiers||[]).length) c.tiers=JSON.parse(JSON.stringify(a.tiers));
+    if(c.missing && c.partyB.name && c.items.length) c.missing=false;
+    c._applied.push(a);
+  });
+  return c;
+}
+/** Biên bản đang soạn: hợp đồng theo ngày ghi nhận */
+const draftContract = d => getContractAt(d.contractKey, d.dateTime);
+/** Các lỗi trong biên bản chưa khớp điều khoản đang hiệu lực tại ngày biên bản */
+function lineSync(d){
+  const c=draftContract(d); const out=[];
+  if(!c || c.missing) return out;
+  (d.lines||[]).forEach((l,i)=>{
+    if(l.other) return;
+    const it=(c.items||[]).find(x=>String(x.code)===String(l.code));
+    if(!it){ out.push({i, missing:true, l}); return; }
+    const std=contractAmount(c,it,l); const act=levelOf(it,l.level).t||'';
+    if(it.title!==l.title || (it.ref||'')!==(l.ref||'') || Number(std)!==Number(l.stdAmount) || (l.actionStd!=null && l.actionStd!==act)) out.push({i, it, std, act, l});
+  });
+  return out;
+}
+function applyLineSync(d){
+  let n=0, miss=0;
+  lineSync(d).forEach(s=>{
+    if(s.missing){ miss++; return; }
+    const l=d.lines[s.i];
+    const manualAmt = l.stdAmount!=null && Number(l.amount)!==Number(l.stdAmount);
+    const manualAct = l.actionStd!=null ? l.action!==l.actionStd : manualAmt;
+    l.title=s.it.title; l.ref=s.it.ref||'';
+    if(!manualAmt) l.amount=s.std;
+    l.stdAmount=s.std;
+    if(!manualAct) l.action=s.act;
+    l.actionStd=s.act; n++;
+  });
+  return {n, miss};
+}
+const isGranted = key => { const c=getContract(key); return !!(c && c.grants && c.grants.appendix); };
+const apxProposals = key => Object.values(DB.audits).filter(a=>a && a.kind==='apxProposal' && (!key || a.contractKey===key));
+const pendingProposals = () => apxProposals().filter(p=>p.status==='pending');
+async function saveContractPatch(k, fn){
+  const cur=DB.contracts[k];
+  const doc=cur ? JSON.parse(JSON.stringify(cur)) : {building:k.split('_')[0], service:k.slice(k.indexOf('_')+1)};
+  fn(doc); await STORE.saveContract(k, doc);
+}
+/** Dán bảng chế tài từ Word/Excel (mỗi dòng 1 lỗi, các cột cách nhau bằng Tab hoặc |): STT | Hành vi | Lần 1 | Lần 2 | Lần 3 */
+function parseMoney(t){
+  const s=String(t).toLowerCase();
+  let m=s.match(/(\d+(?:[.,]\d+)?)\s*(triệu|tr\b)/); if(m) return Math.round(parseFloat(m[1].replace(',','.'))*1e6);
+  m=s.match(/(\d{1,3}(?:[.,]\d{3})+|\d{4,})/); if(m) return Number(m[1].replace(/[.,]/g,''));
+  return null;
+}
+function parseLevelCell(t){
+  t=String(t||'').trim(); if(!t) return null;
+  const pm=t.match(/(\d+(?:[.,]\d+)?)\s*%(?:\s*(?:-|–|đến)\s*(\d+(?:[.,]\d+)?)\s*%)?/);
+  if(pm){ const base=/tài sản/i.test(t)?'asset':/giá trị\s*(hợp đồng|hđ)/i.test(t)?'contract':'fee';
+    const l={pct:parseFloat(pm[1].replace(',','.')), base, t}; if(pm[2]) l.pctMax=parseFloat(pm[2].replace(',','.')); return l; }
+  const a=parseMoney(t);
+  return {a:a||0, t};
+}
+function parsePenaltyTable(text){
+  const rows=String(text||'').split(/\r?\n/).map(r=>r.split(/\t|\s\|\s|\|/).map(x=>x.trim())).filter(r=>r.some(Boolean));
+  const items=[]; const skipped=[];
+  rows.forEach(r=>{
+    let cells=r.slice(); while(cells.length && !cells[cells.length-1]) cells.pop();
+    if(cells.length<2){ skipped.push(r.join(' ')); return; }
+    let code='';
+    if(/^[A-Za-z]{0,3}\d{0,3}[.)]?$/.test(cells[0]) && cells[0].length<=5){ code=cells.shift().replace(/[.)]$/,''); }
+    const title=cells.shift()||'';
+    if(!title || /^(hành vi|nội dung|lỗi vi phạm|stt)/i.test(title)){ skipped.push(r.join(' ')); return; }
+    const levels=cells.map(parseLevelCell).filter(Boolean);
+    if(!levels.length){ skipped.push(r.join(' ')); return; }
+    items.push({code:code||String(items.length+1).padStart(2,'0'), title, ref:'', levels});
+  });
+  return {items, skipped};
 }
 function contractKeysFor(user){
   const keys=[]; Object.keys(BUILDINGS).forEach(b=>{ if(user.role==='admin' || user.building===b){ ['SECURITY','CLEANING'].forEach(s=>keys.push(ckey(b,s))); } });
@@ -1004,7 +1127,7 @@ function lineKey(l){ return l.other ? 'OTHER|'+(l.group||'Khác') : l.code; }
 function lineLabel(l){ return l.other ? 'Lỗi khác – '+(l.group||'Khác') : l.title; }
 function otherNote(l, rec){ if(!l.other) return ''; return isDeducted(l) ? 'Có khấu trừ phí DV' : (rec && rec.status==='approved' ? 'Không khấu trừ phí DV' : 'Khấu trừ: chờ admin quyết định'); }
 function priorCount(rec, code, uptoLineIdx){
-  const c=getContract(rec.contractKey); const per = c && c.offensePeriod==='term' ? null : periodOf(rec.dateTime);
+  const c=getContractAt(rec.contractKey, rec.dateTime); const per = c && c.offensePeriod==='term' ? null : periodOf(rec.dateTime);
   let n=0;
   DB.records.forEach(r=>{
     if(r.id===rec.id || r.contractKey!==rec.contractKey) return;
@@ -1032,7 +1155,7 @@ function nextNoticeNo(n){
 
 /** Tổng hợp tháng cho 1 hợp đồng */
 function monthSummary(key, period){
-  const c=getContract(key);
+  const c=getContractAt(key, periodEnd(period));
   const recs=DB.records.filter(r=>r.contractKey===key && periodOf(r.dateTime)===period).sort((a,b)=>(a.dateTime||'').localeCompare(b.dateTime||''));
   const approved=recs.filter(r=>r.status==='approved');
   const notApproved=recs.filter(r=>r.status!=='approved');
@@ -1089,21 +1212,28 @@ function docHdr(c, no, dateISO){
     <div><b>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</b><b style="font-weight:600">Độc lập – Tự do – Hạnh phúc</b><span class="ul"></span><div class="date">TP. Hồ Chí Minh, ${dLong(dateISO)}</div></div>
   </div>`;
 }
-function basisList(c){
+/** Căn cứ pháp lý (văn bản thuần) — gồm các phụ lục/HĐ liên quan đang hiệu lực */
+function basisText(c){
   const li=[];
   li.push(`Căn cứ Bộ luật Dân sự số 91/2015/QH13 và Luật Thương mại số 36/2005/QH11;`);
-  if(c.contractNo) li.push(`Căn cứ Hợp đồng dịch vụ số ${esc(c.contractNo)}${c.contractDate?` ký ngày ${dDMY(c.contractDate)}`:''} giữa ${esc(c.partyA.name)} và ${esc(c.partyB.name)};`);
-  if(c.appendix) li.push(`Căn cứ ${esc(c.appendix)};`);
-  if(c.penaltyRef) li.push(`Căn cứ ${esc(c.penaltyRef)};`);
+  if(c.contractNo) li.push(`Căn cứ Hợp đồng dịch vụ số ${c.contractNo}${c.contractDate?` ký ngày ${dDMY(c.contractDate)}`:''} giữa ${c.partyA.name} và ${c.partyB.name};`);
+  if(c.appendix) li.push(`Căn cứ ${c.appendix};`);
+  (c._applied||[]).forEach(a=>{
+    if(a.kind==='contract' && a.overrides && a.overrides.contractNo && a.overrides.contractNo===c.contractNo) return; // đã nêu ở dòng HĐ
+    if(c.appendix && a.no && c.appendix.includes(a.no)) return;
+    li.push(`Căn cứ ${apxLabel(a)}${a.title?' – '+a.title:''};`);
+  });
+  if(c.penaltyRef) li.push(`Căn cứ ${c.penaltyRef};`);
   return li;
 }
+function basisList(c){ return basisText(c).map(esc); }
 function signBlock(cols){
   return `<div class="sign" style="grid-template-columns:repeat(${cols.length},1fr)">${cols.map(c=>`<div><div class="role">${esc(c.role)}</div><div class="note">${esc(c.note||'(Ký, ghi rõ họ tên)')}</div><div class="space"></div><div class="nm">${esc(c.name||'')}</div></div>`).join('')}</div>`;
 }
 
 /* ---------- BIÊN BẢN ---------- */
 function renderRecordDoc(rec, photos, opt={}){
-  const c=getContract(rec.contractKey); const b=BUILDINGS[rec.building]; const S=SERVICES[rec.service];
+  const c=getContractAt(rec.contractKey, rec.dateTime); const b=BUILDINGS[rec.building]; const S=SERVICES[rec.service];
   const t=recTotals(rec);
   const lines=rec.lines||[];
   const rows = lines.length ? lines.map((l,i)=>`<tr>
@@ -1127,7 +1257,7 @@ function renderRecordDoc(rec, photos, opt={}){
     ${docHdr(c, rec.no, rec.dateTime)}
     <h1>BIÊN BẢN GHI NHẬN VI PHẠM</h1>
     <div class="h1sub">VÀ ÁP DỤNG CHẾ TÀI ${esc(S.full.toUpperCase())}</div>
-    <ul class="basis">${basisList(c).map(x=>`<li>${x}</li>`).join('')}${lines.some(l=>l.other)?'<li>Căn cứ Nội quy tòa nhà và quy trình vận hành (SOP) của Bên A đối với các lỗi ngoài khung chế tài của Hợp đồng.</li>':''}<li>Căn cứ kết quả kiểm tra, ghi nhận thực tế tại hiện trường${rec.source?` (${esc(rec.source)})`:''}.</li></ul>
+    <ul class="basis">${(rec.status==='approved' && Array.isArray(rec.basis) && rec.basis.length ? rec.basis : basisText(c)).map(x=>`<li>${esc(x)}</li>`).join('')}${lines.some(l=>l.other)?'<li>Căn cứ Nội quy tòa nhà và quy trình vận hành (SOP) của Bên A đối với các lỗi ngoài khung chế tài của Hợp đồng.</li>':''}<li>Căn cứ kết quả kiểm tra, ghi nhận thực tế tại hiện trường${rec.source?` (${esc(rec.source)})`:''}.</li></ul>
     <p>Hôm nay, vào lúc ${tHM(rec.dateTime)||'……'} ${dLong(rec.dateTime)}, tại ${esc(rec.location||'……………')} – Tòa nhà ${esc(b.name)} (${esc(b.addr)}), chúng tôi gồm:</p>
     <div class="parties">
       <div class="pb"><div class="pt">Bên A – Bên sử dụng dịch vụ</div><b>${esc(c.partyA.name)}</b><div>Đại diện: <b>${esc(rec.repA||'……………')}</b></div><div>Chức vụ: ${esc(rec.roleA||'')}</div></div>
@@ -1223,7 +1353,7 @@ const NOTICE_TYPES = {
   quality:{label:'Nhắc nhở chất lượng tháng', subject:'Nhắc nhở kết quả đánh giá chất lượng dịch vụ tháng'},
 };
 function renderNoticeDoc(n, opt={}){
-  const c=getContract(n.contractKey); const b=BUILDINGS[c.building]; const Sv=SERVICES[c.service]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
+  const c=getContractAt(n.contractKey, n.date); const b=BUILDINGS[c.building]; const Sv=SERVICES[c.service]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
   const recs=(n.recordIds||[]).map(id=>DB.records.find(r=>r.id===id)).filter(Boolean).sort((a,b)=>(a.dateTime||'').localeCompare(b.dateTime||''));
   let stt=0, sum=0, needReplace=false;
   let sumOut=0;
@@ -1436,7 +1566,7 @@ const VIEWS=[
   {id:'summary', label:'Tổng hợp tháng', icon:'sum'},
   {id:'notice', label:'Thông báo', icon:'mail'},
   {id:'dash', label:'Dashboard', icon:'chart'},
-  {id:'contracts', label:'Hợp đồng', icon:'gear'},
+  {id:'contracts', label:'Hợp đồng', icon:'gear', badge:true},
 ];
 function renderShell(){
   const u=CUR.user; const ini=(u.name||'?').trim().split(/\s+/).slice(-1)[0].charAt(0).toUpperCase();
@@ -1472,6 +1602,8 @@ function updateBadges(){
     queue.textContent=n; queue.classList.toggle('hidden', !n);
     queue.title='Biên bản đang chờ duyệt';
   }
+  const cb=$('#bdg-contracts');
+  if(cb){ const n=isAdmin()?pendingProposals().length:apxProposals().filter(p=>p.status==='rejected'&&p.building===CUR.user.building).length; cb.textContent=n; cb.classList.toggle('hidden', !n); cb.title=isAdmin()?'Đề xuất phụ lục chờ duyệt':'Đề xuất phụ lục bị từ chối'; }
   if(isAdmin()){ const n=DB.records.filter(r=>r.status==='pending').length; document.title=(n?`(${n}) `:'')+BASE_TITLE; }
   renderSyncBar();
 }
@@ -1511,10 +1643,10 @@ function canEdit(r){
 function emptyLine(){ return {code:'', level:1, qty:1, amount:0, action:'', detail:'', comp:0, assetValue:0, pctUsed:null, _auto:true, _autoAction:true}; }
 
 function viewCreate(v){
-  const d=CUR.draft; const c=getContract(d.contractKey); const ed=canEdit(d);
+  const d=CUR.draft; const c=draftContract(d); const ed=canEdit(d);
   const isNew=!DB.records.find(r=>r.id===d.id);
   const bSegs=Object.entries(BUILDINGS).map(([k,b])=>`<button class="seg ${d.building===k?'on':''}" data-b="${k}" ${(!isAdmin()&&CUR.user.building!==k)||!ed?'disabled':''}>${esc(b.name)}</button>`).join('');
-  const sSegs=Object.entries(SERVICES).map(([k,s])=>{ const cc=getContract(ckey(d.building,k)); return `<button class="seg ${d.service===k?'on':''}" data-s="${k}" ${!ed?'disabled':''}>${s.full}<small>${esc(cc.missing?'Chưa có HĐ':partyBShort(cc))}</small></button>`; }).join('');
+  const sSegs=Object.entries(SERVICES).map(([k,s])=>{ const cc=getContractAt(ckey(d.building,k), d.dateTime); return `<button class="seg ${d.service===k?'on':''}" data-s="${k}" ${!ed?'disabled':''}>${s.full}<small>${esc(cc.missing?'Chưa có HĐ':partyBShort(cc))}</small></button>`; }).join('');
   const flags=[];
   if(c.missing) flags.push(`<div class="flag bad">${ic('alert')}<div>Chưa có hợp đồng ${SERVICES[d.service].name} cho ${esc(BUILDINGS[d.building].name)} trên hệ thống. ${isAdmin()?'Vào <b>Hợp đồng & mức phạt</b> để nhập.':'Liên hệ Quản lý vận hành để cập nhật.'}</div></div>`);
   else if(contractExpired(c)) flags.push(`<div class="flag">${ic('alert')}<div>Hợp đồng theo hồ sơ đã hết hạn ngày ${dDMY(c.termTo)}. Mức phạt đang áp dụng theo HĐ/phụ lục gần nhất — đề nghị cập nhật phụ lục gia hạn.</div></div>`);
@@ -1529,7 +1661,7 @@ function viewCreate(v){
       <div class="card"><div class="card-h"><h3><span class="step">1</span>Dự án &amp; nhà thầu</h3><span class="pill s-${d.status}">${STATUS[d.status]}</span></div><div class="card-b">
         <label class="f">Tòa nhà <span class="req">*</span></label><div class="segs">${bSegs}</div>
         <label class="f" style="margin-top:12px">Loại dịch vụ <span class="req">*</span></label><div class="segs two">${sSegs}</div>
-        ${c.missing?'':`<dl class="kv"><dt>Bên A</dt><dd>${esc(c.partyA.name)}</dd><dt>Nhà thầu (Bên B)</dt><dd>${esc(c.partyB.name)}</dd><dt>Hợp đồng</dt><dd>${esc(c.contractNo)}${c.appendix?' + PL':''}</dd><dt>Phí dịch vụ/tháng</dt><dd>${fmtd(c.monthlyFee)}</dd></dl>`}
+        ${c.missing?'':`<dl class="kv"><dt>Bên A</dt><dd>${esc(c.partyA.name)}</dd><dt>Nhà thầu (Bên B)</dt><dd>${esc(c.partyB.name)}</dd><dt>Hợp đồng</dt><dd>${esc(c.contractNo)}${c.appendix?' + PL':''}</dd>${(c._applied||[]).length?`<dt>PL/HĐ liên quan áp dụng</dt><dd>${c._applied.map(a=>esc(apxLabel(a))).join('<br>')}</dd>`:''}<dt>Phí dịch vụ/tháng</dt><dd>${fmtd(c.monthlyFee)}</dd></dl>`}
         ${flags.join('')}
       </div></div>
 
@@ -1571,7 +1703,7 @@ function viewCreate(v){
   $$('[data-s]',v).forEach(b=>b.onclick=()=>switchContract(d.building, b.dataset.s));
   $$('[data-k]',v).forEach(inp=>{
     inp.disabled = !ed;
-    inp.addEventListener('input', ()=>{ d[inp.dataset.k]=inp.value; CUR.dirty=true; if(inp.dataset.k==='dateTime'){ refreshLineSuggest(); } schedulePreview(); });
+    inp.addEventListener('input', ()=>{ d[inp.dataset.k]=inp.value; CUR.dirty=true; if(inp.dataset.k==='dateTime'){ renderLineBox(); } schedulePreview(); });
   });
   $('#btnRemedy').disabled=!ed;
   $('#btnRemedy').onclick=()=>{ d.remedy=suggestRemedy(d); $('[data-k=remedy]').value=d.remedy; if(!d.remedyDeadline){ d.remedyDeadline=addDays(d.dateTime, c.remedyDays||3); $('[data-k=remedyDeadline]').value=d.remedyDeadline; } CUR.dirty=true; refreshPreview(); };
@@ -1587,7 +1719,7 @@ function viewCreate(v){
 function addDays(dt, n){ const d=new Date((dt||nowLocal()).slice(0,10)+'T00:00:00'); d.setDate(d.getDate()+Number(n||0)); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; }
 function suggestRemedy(d){
   const acts=[]; (d.lines||[]).forEach(l=>{ if(l.action && !acts.includes(l.action)) acts.push(l.action); });
-  const c=getContract(d.contractKey);
+  const c=draftContract(d);
   let s='Bên B chấn chỉnh ngay nhân sự vi phạm, nhắc nhở toàn đội tuân thủ nội quy tòa nhà và quy trình làm việc.';
   if(acts.some(a=>/thay|điều chuyển|sa thải|đổi người/i.test(a))) s+=' Thay thế/điều chuyển nhân sự vi phạm theo chế tài hợp đồng'+(d.service==='SECURITY'?' trong vòng 24 giờ':'')+' và cập nhật danh sách nhân sự cho BQL.';
   if(acts.some(a=>/bổ sung/i.test(a))) s+=' Bổ sung đầy đủ công cụ/nhân sự theo hợp đồng trong thời hạn quy định.';
@@ -1607,12 +1739,12 @@ async function switchContract(b, s){
 
 /* ---- line editor ---- */
 function renderLineBox(){
-  const d=CUR.draft; const c=getContract(d.contractKey); const ed=canEdit(d); const box=$('#lineBox'); if(!box) return;
+  const d=CUR.draft; const c=draftContract(d); const ed=canEdit(d); const box=$('#lineBox'); if(!box) return;
   if(!CUR.lineEdit) CUR.lineEdit={idx:-1, line:emptyLine()};
   const L=CUR.lineEdit.line; const isOth=!!L.other;
   const item=isOth?null:(c.items||[]).find(i=>i.code===L.code);
   const hasItems=!!(c.items||[]).length;
-  const opts=(c.items||[]).map(i=>`<option value="${esc(i.code)}" ${!isOth&&L.code===i.code?'selected':''}>${esc(i.code)} – ${esc(i.title.length>110?i.title.slice(0,108)+'…':i.title)}</option>`).join('');
+  const opts=(c.items||[]).map(i=>`<option value="${esc(i.code)}" ${!isOth&&L.code===i.code?'selected':''}>${esc(i.code)} – ${esc(i.title.length>110?i.title.slice(0,108)+'…':i.title)}${i._apx?' [PL]':''}</option>`).join('');
   const othOpt=`<option value="__OTHER__" ${isOth?'selected':''}>➕ Lỗi khác – ngoài khung chế tài HĐ (tự nhập)</option>`;
   const upto=CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length;
   let editor='';
@@ -1664,9 +1796,12 @@ function renderLineBox(){
   const t=recTotals(d);
   const list = d.lines.length ? `<div class="line-list">${d.lines.map((l,i)=>`<div class="lineitem ${l.other?'oth':''}"><div><div class="t">${l.other?`<span class="tag-oth">NGOÀI HĐ</span>${esc(l.group||'Khác')} · `:esc(l.code)+' · '}${esc(l.title)}</div><div class="m">Lần ${l.level} · SL ${l.qty} · ${esc(l.action)}${l.detail?' — '+esc(l.detail.slice(0,90)):''}</div></div><div><div class="amt">${fmtd(l.amount)}</div>${l.comp?`<div class="m" style="text-align:right">+ BT ${fmtd(l.comp)}</div>`:''}${l.other?(ed&&isAdmin()?`<div style="text-align:right;margin-top:2px"><label class="ddchk" title="Tính tiền phạt lỗi này vào khấu trừ phí dịch vụ tháng"><input type="checkbox" data-dd="${i}" ${l.deduct?'checked':''}>Khấu trừ</label></div>`:`<div class="m" style="text-align:right">${otherNote(l,d)}</div>`):''}</div>${ed?`<div class="acts"><button class="btn btn-g btn-sm" data-ed="${i}" title="Sửa">${ic('edit')}</button><button class="btn btn-g btn-sm" data-rm="${i}" title="Xóa">${ic('trash')}</button></div>`:''}</div>`).join('')}</div>
     <div class="totalbar"><span>${d.lines.length} lỗi · Tổng phạt${t.comp?' + bồi thường':''}${t.nonDeduct?`<div style="font-size:11px;font-weight:400;opacity:.85">Khấu trừ phí DV: ${fmtd(t.deduct+t.comp)} · ${d.status==='approved'?'không khấu trừ':'chờ admin quyết định'}: ${fmtd(t.nonDeduct)}</div>`:''}</span><b>${fmtd(t.fine+t.comp)}</b></div>` : `<div class="hint" style="margin-top:10px">Chưa có lỗi nào trong biên bản.</div>`;
-  box.innerHTML=editor+list;
+  const sync=ed?lineSync(d):[];
+  const syncBar=sync.length?`<div class="flag bad" style="margin:0 0 10px">${ic('alert')}<div><b>${sync.length} lỗi chưa khớp điều khoản chế tài đang hiệu lực ngày ${dDMY(d.dateTime)}</b>${(c._applied||[]).length?' (theo '+c._applied.map(a=>esc(apxLabel(a))).join(', ')+')':''}: ${sync.map(x=>esc(x.l.code)+(x.missing?' (không còn trong danh mục)':'')).join(', ')}.${sync.some(x=>!x.missing)?` <button class="btn btn-p btn-sm" id="lnSync" style="margin-left:6px">${ic('undo')}Đồng bộ theo phụ lục</button>`:''}${sync.some(x=>x.missing)?'<div class="hint" style="margin:4px 0 0">Lỗi không còn trong danh mục: xóa và chọn lại lỗi phù hợp hoặc ghi nhận bằng Lỗi khác.</div>':''}</div></div>`:'';
+  box.innerHTML=syncBar+editor+list;
 
   if(!ed) return;
+  if($('#lnSync',box)) $('#lnSync',box).onclick=()=>{ const r=applyLineSync(d); CUR.dirty=true; CUR.lineEdit=null; toast(`Đã đồng bộ ${r.n} lỗi theo điều khoản đang hiệu lực.${r.miss?` Còn ${r.miss} lỗi không có trong danh mục — cần chọn lại.`:''}`, !!r.miss); renderLineBox(); refreshPreview(); };
   $$('[data-dd]',box).forEach(cb=>cb.onchange=()=>{ d.lines[+cb.dataset.dd].deduct=cb.checked; CUR.dirty=true; renderLineBox(); refreshPreview(); });
   $$('[data-rm]',box).forEach(b=>b.onclick=()=>{ d.lines.splice(+b.dataset.rm,1); CUR.lineEdit=null; CUR.dirty=true; renderLineBox(); refreshPreview(); });
   $$('[data-ed]',box).forEach(b=>b.onclick=()=>{ const i=+b.dataset.ed; CUR.lineEdit={idx:i, line:{...d.lines[i], _auto:d.lines[i].amount===d.lines[i].stdAmount, _autoAction:false}}; renderLineBox(); $('#lineBox').scrollIntoView({behavior:'smooth', block:'start'}); });
@@ -1711,7 +1846,7 @@ function renderLineBox(){
     $('#lnAdd').onclick=()=>{
       if(!(L.qty>=1)) L.qty=1;
       if(L.amount==null||isNaN(L.amount)) L.amount=0;
-      const clean={code:L.code, title:item.title, ref:item.ref||'', level:L.level, qty:L.qty, amount:Number(L.amount)||0, stdAmount:contractAmount(c,item,L), action:L.action||'', detail:L.detail||'', comp:Number(L.comp)||0, assetValue:Number(L.assetValue)||0, pctUsed:L.pctUsed};
+      const clean={code:L.code, title:item.title, ref:item.ref||'', level:L.level, qty:L.qty, amount:Number(L.amount)||0, stdAmount:contractAmount(c,item,L), action:L.action||'', actionStd:levelOf(item,L.level).t||'', detail:L.detail||'', comp:Number(L.comp)||0, assetValue:Number(L.assetValue)||0, pctUsed:L.pctUsed};
       commitLine(clean);
     };
   }
@@ -1726,7 +1861,7 @@ function renderLineBox(){
 }
 function recalcLine(L){
   if(L.other) return;
-  const d=CUR.draft; const c=getContract(d.contractKey); const item=(c.items||[]).find(i=>i.code===L.code); if(!item) return;
+  const d=CUR.draft; const c=draftContract(d); const item=(c.items||[]).find(i=>i.code===L.code); if(!item) return;
   const lvl=levelOf(item,L.level);
   if(L._auto!==false) L.amount=contractAmount(c,item,L);
   if(L._autoAction!==false) L.action=lvl.t||'';
@@ -1734,9 +1869,10 @@ function recalcLine(L){
 function refreshLineSuggest(){
   const el=$('#lnSuggest'); if(!el||!CUR.lineEdit) return; const L=CUR.lineEdit.line; const d=CUR.draft; if(!L.code){ el.textContent=''; return; }
   const n=priorCount(d, lineKey(L), CUR.lineEdit.idx>=0?CUR.lineEdit.idx:d.lines.length);
-  const c=getContract(d.contractKey); const per=c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng '+periodLabel(periodOf(d.dateTime));
+  const c=draftContract(d); const per=c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng '+periodLabel(periodOf(d.dateTime));
   if(L.other){ el.textContent = n ? `Đã có ${n} lỗi khác nhóm "${L.group}" ${per} → gợi ý: Lần ${n+1}` : `Lần đầu có lỗi nhóm "${L.group}" ${per}.`; return; }
-  const it=c.items.find(i=>i.code===L.code);
+  const it=(c.items||[]).find(i=>i.code===L.code);
+  if(!it){ el.textContent='Lỗi này không còn trong danh mục chế tài đang hiệu lực tại ngày biên bản.'; return; }
   el.textContent = n ? `Đã có ${n} lần vi phạm lỗi này ${per} → gợi ý: Lần ${Math.min(n+1,it.levels.length)}${n+1>it.levels.length?'+':''}` : `Lần đầu vi phạm lỗi này ${c.offensePeriod==='term'?'trong thời hạn HĐ':'trong tháng'}.`;
 }
 
@@ -1799,7 +1935,7 @@ function renderActionBar(){
   on('abDel', async()=>{ if(!(await confirmBox('Xóa biên bản','Xóa vĩnh viễn biên bản '+(d.no||'nháp')+'?','Xóa',true))) return; busy(true); try{ await STORE.deleteRecord(d.id); toast('Đã xóa.'); CUR.dirty=false; CUR.draft=newDraft(); CUR.draftPhotos=[]; CUR.prevPhotoCount=0; renderView(); }catch(e){ toast('Không xóa được: '+e.message,true);} busy(false); });
 }
 function validateDraft(d, strict){
-  const c=getContract(d.contractKey); const errs=[];
+  const c=draftContract(d); const errs=[];
   if(c.missing) errs.push('Hợp đồng chưa có trên hệ thống.');
   if(!d.dateTime) errs.push('Thiếu thời điểm ghi nhận.');
   if(strict){ if(!d.location.trim()) errs.push('Thiếu vị trí/khu vực.'); if(!d.repA.trim()) errs.push('Thiếu đại diện Bên A.'); if(!d.lines.length) errs.push('Chưa có lỗi vi phạm nào.'); }
@@ -1812,6 +1948,14 @@ async function saveDraft(status){
   if(status==='pending' && !canEdit(d)) return toast('Không thể gửi biên bản này để duyệt.', true);
   if(status==='draft' && !canEdit(d)) return toast('Không thể chỉnh sửa biên bản này.', true);
   const errs=validateDraft(d, strict); if(errs.length) return toast(errs.join(' '), true);
+  if(strict){
+    const sync=lineSync(d);
+    if(sync.some(x=>x.missing)) return toast(`Có lỗi không còn trong danh mục chế tài đang hiệu lực ngày ${dDMY(d.dateTime)} (${sync.filter(x=>x.missing).map(x=>x.l.code).join(', ')}). Xóa và chọn lại trước khi ${status==='approved'?'duyệt':'gửi'}.`, true);
+    if(sync.length){
+      if(!(await confirmBox('Đồng bộ điều khoản chế tài', `Có <b>${sync.length} lỗi</b> chưa khớp phụ lục/hợp đồng đang hiệu lực ngày ${dDMY(d.dateTime)} (tên lỗi, căn cứ hoặc mức phạt đã thay đổi). Web sẽ cập nhật theo điều khoản mới rồi mới ${status==='approved'?'duyệt':'gửi'} — số tiền anh/chị đã tự điều chỉnh được giữ nguyên.`, 'Đồng bộ và tiếp tục'))) return;
+      applyLineSync(d); renderLineBox(); refreshPreview();
+    }
+  }
   if(status==='approved'){
     const over=d.lines.filter(l=>!l.other && Number(l.amount)!==Number(l.stdAmount));
     const oth=d.lines.filter(l=>l.other); const msgs=[];
@@ -1825,6 +1969,7 @@ async function saveDraft(status){
     if(!d.no) d.no=nextRecordNo(d);
     const t=recTotals(d); d.totalFine=t.fine; d.totalComp=t.comp; d.totalDeduct=t.deduct;
     const previousStatus=d.status;
+    d.basis=basisText(draftContract(d)); // chốt căn cứ pháp lý tại thời điểm lưu — biên bản chính thức không đổi khi có phụ lục mới
     d.status=status; d.photoCount=CUR.draftPhotos.length;
     if(!d.createdAt) d.createdAt=new Date().toISOString();
     if(status==='pending' && previousStatus!=='pending'){
@@ -1955,7 +2100,7 @@ function viewApprovals(v){
    3. TỔNG HỢP THÁNG
    ===================================================================== */
 function viewSummary(v){
-  const F=CUR.f.sum; const keys=contractKeysFor(CUR.user).filter(k=>!getContract(k).missing);
+  const F=CUR.f.sum; const keys=contractKeysFor(CUR.user).filter(k=>!getContractAt(k).missing);
   if(!F.key || !keys.includes(F.key)) F.key=keys[0]||'';
   v.innerHTML=pageHead('Khấu trừ phí dịch vụ','Tổng hợp chế tài tháng','Chỉ tính biên bản chính thức. Nhập điểm đánh giá chất lượng tháng để tính mức trừ theo khung điểm của từng hợp đồng.',
     `<input type="month" id="sP" value="${F.p}">${isAdmin()?`<button class="btn btn-p" id="sAll">${ic('pdf')}PDF tổng hợp toàn danh mục</button>`:''}`)+
@@ -2002,9 +2147,9 @@ function drawSummaryDetail(){
    4. THÔNG BÁO NHÀ THẦU
    ===================================================================== */
 function viewNotice(v){
-  const F=CUR.f.notice; const keys=contractKeysFor(CUR.user).filter(k=>!getContract(k).missing);
+  const F=CUR.f.notice; const keys=contractKeysFor(CUR.user).filter(k=>!getContractAt(k).missing);
   if(!F.key||!keys.includes(F.key)) F.key=keys[0]||'';
-  const c=F.key?getContract(F.key):null;
+  const c=F.key?getContractAt(F.key, F.date):null;
   const recs=DB.records.filter(r=>r.contractKey===F.key && periodOf(r.dateTime)===F.p && r.status==='approved').sort((a,b)=>(a.dateTime||'').localeCompare(b.dateTime||''));
   if(!F._init || F._initFor!==F.key+F.p){ F.sel=recs.map(r=>r.id); F._init=true; F._initFor=F.key+F.p;
     const prev=DB.notices.filter(n=>n.contractKey===F.key && n.issued && (n.period||'')>=addMonths(F.p,-5)).length;
@@ -2059,7 +2204,7 @@ function viewNotice(v){
    5. DASHBOARD
    ===================================================================== */
 function viewDash(v){
-  const F=CUR.f.dash; const P=F.p; const keys=contractKeysFor(CUR.user).filter(k=>!getContract(k).missing);
+  const F=CUR.f.dash; const P=F.p; const keys=contractKeysFor(CUR.user).filter(k=>!getContractAt(k).missing);
   const recsM=DB.records.filter(r=>periodOf(r.dateTime)===P && keys.includes(r.contractKey));
   const appr=recsM.filter(r=>r.status==='approved');
   const sums=keys.map(k=>monthSummary(k,P));
@@ -2104,7 +2249,7 @@ function viewDash(v){
   <div class="card" style="margin-top:16px"><div class="card-h"><h3>Cảnh báo theo hợp đồng</h3></div><div class="card-b">
     ${sums.flatMap(s=>s.alerts.filter(a=>a.lv==='bad').map(a=>`<div class="flag bad">${ic('alert')}<div><b>${esc(contractLabel(s.c.building+'_'+s.c.service))}:</b> ${esc(a.t)}</div></div>`)).join('')}
     ${expired.map(c=>`<div class="flag">${ic('alert')}<div><b>${esc(contractLabel(c.building+'_'+c.service))}:</b> hợp đồng theo hồ sơ hết hạn ${dDMY(c.termTo)} — cần cập nhật phụ lục gia hạn.</div></div>`).join('')}
-    ${keys.length<contractKeysFor(CUR.user).length?`<div class="flag">${ic('info')}<div>Chưa có HĐ trên hệ thống: ${contractKeysFor(CUR.user).filter(k=>getContract(k).missing).map(k=>esc(contractLabel(k))).join(', ')}.</div></div>`:''}
+    ${keys.length<contractKeysFor(CUR.user).length?`<div class="flag">${ic('info')}<div>Chưa có HĐ trên hệ thống: ${contractKeysFor(CUR.user).filter(k=>getContractAt(k).missing).map(k=>esc(contractLabel(k))).join(', ')}.</div></div>`:''}
     ${!sums.some(s=>s.alerts.some(a=>a.lv==='bad'))&&!expired.length?'<div class="hint">Không có cảnh báo.</div>':''}
   </div></div>`;
   $('#dP').onchange=e=>{ F.p=e.target.value||curPeriod(); viewDash(v); };
@@ -2117,16 +2262,203 @@ function viewDash(v){
    6. HỢP ĐỒNG & MỨC PHẠT
    ===================================================================== */
 function viewContracts(v){
-  const keys=contractKeysFor(CUR.user);
-  v.innerHTML=pageHead('Cấu hình','Hợp đồng & danh mục mức phạt', isAdmin()?'Dữ liệu trích từ bản scan hợp đồng. Anh có thể chỉnh sửa, thêm lỗi, cập nhật phụ lục mới — bản sửa áp dụng cho các biên bản lập sau đó.':'Danh mục lỗi và mức phạt đang áp dụng (chỉ xem).')+
-  `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">${keys.map(k=>{ const c=getContract(k);
+  const keys=contractKeysFor(CUR.user); const td=todayLocal();
+  const pend=isAdmin()?pendingProposals():[];
+  const grantPanel = isAdmin() ? `<div class="card" style="margin-bottom:14px"><div class="card-h"><h3>${ic('check')} Cấp quyền dự án: thêm phụ lục / hợp đồng dịch vụ liên quan</h3>${pend.length?`<span class="pill s-pending">${pend.length} đề xuất chờ duyệt</span>`:''}</div><div class="card-b">
+      <div class="hint" style="margin-top:0">Tick để BQL dự án được <b>đề xuất</b> phụ lục / HĐ dịch vụ liên quan cho hợp đồng đó (nhập điều khoản chế tài, mức phạt, phí dịch vụ mới…). Đề xuất chỉ được áp dụng vào biên bản sau khi anh duyệt. Phụ lục do admin nhập được áp dụng ngay theo ngày hiệu lực.</div>
+      <table class="t" style="margin-top:8px"><thead><tr><th>Dự án</th><th>Dịch vụ</th><th style="width:110px" class="num">PL/HĐ liên quan</th><th style="width:220px">BQL được đề xuất</th></tr></thead><tbody>${keys.map(k=>{ const c=getContract(k); const g=c.grants||{}; const n=(c.appendices||[]).filter(a=>a.status!=='void').length;
+        return `<tr><td><b>${esc(BUILDINGS[c.building].name)}</b></td><td>${SERVICES[c.service].name}</td><td class="num">${n||''}</td><td><label class="ddchk"><input type="checkbox" data-grant="${k}" ${g.appendix?'checked':''}> Cho phép${g.appendix&&g.by?` <span class="muted">(${esc(g.by)} – ${dDMY(g.at)})</span>`:''}</label></td></tr>`; }).join('')}</tbody></table>
+    </div></div>` : '';
+  v.innerHTML=pageHead('Cấu hình','Hợp đồng & danh mục mức phạt', isAdmin()?'Dữ liệu trích từ bản scan hợp đồng. Anh có thể chỉnh sửa, thêm lỗi, thêm <b>phụ lục / hợp đồng dịch vụ liên quan</b> — điều khoản chế tài được đồng bộ vào biên bản theo ngày hiệu lực.':'Danh mục lỗi và mức phạt đang áp dụng (chỉ xem).'+(keys.some(isGranted)?' Dự án được cấp quyền có thể đề xuất phụ lục / HĐ liên quan để Quản lý vận hành duyệt.':''))+grantPanel+
+  `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">${keys.map(k=>{ const c0=getContract(k); const c=getContractAt(k, td);
+    const apx=(c0.appendices||[]); const act=(c._applied||[]);
+    const myProps=apxProposals(k).filter(p=>p.status==='pending'||(!isAdmin()&&p.status==='rejected'));
     return `<div class="card"><div class="card-h"><h3>${esc(contractLabel(k))}</h3>${c.missing?'<span class="pill s-returned">Chưa có HĐ</span>':contractExpired(c)?'<span class="pill s-pending">Hết hạn theo hồ sơ</span>':'<span class="pill s-approved">Đang áp dụng</span>'}</div><div class="card-b">
-      ${c.missing?`<div class="hint">Chưa có hợp đồng trên hệ thống.</div>`:`<dl class="kv" style="margin-top:0"><dt>Nhà thầu</dt><dd>${esc(partyBShort(c))}</dd><dt>Số HĐ</dt><dd>${esc(c.contractNo)}</dd><dt>Thời hạn</dt><dd>${dDMY(c.termFrom)} – ${c.termTo?dDMY(c.termTo):'…'}</dd><dt>Phí DV/tháng</dt><dd>${fmtd(c.monthlyFee)}</dd><dt>Danh mục lỗi</dt><dd>${(c.items||[]).length} hạng mục</dd></dl>`}
+      ${c.missing?`<div class="hint">Chưa có hợp đồng trên hệ thống.</div>`:`<dl class="kv" style="margin-top:0"><dt>Nhà thầu</dt><dd>${esc(partyBShort(c))}</dd><dt>Số HĐ</dt><dd>${esc(c.contractNo)}</dd><dt>Thời hạn</dt><dd>${dDMY(c.termFrom)} – ${c.termTo?dDMY(c.termTo):'…'}</dd><dt>Phí DV/tháng</dt><dd>${fmtd(c.monthlyFee)}</dd><dt>Danh mục lỗi</dt><dd>${(c.items||[]).length} hạng mục${act.length?' (đã gồm phụ lục)':''}</dd>${apx.length?`<dt>PL/HĐ liên quan</dt><dd>${act.length} đang áp dụng / ${apx.length} đã nhập</dd>`:''}</dl>`}
       ${(c.flags||[]).map(f=>`<div class="flag">${ic('info')}<div>${esc(f)}</div></div>`).join('')}
-      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn ${isAdmin()?'btn-p':'btn-o'} btn-sm" data-ce="${k}">${ic(isAdmin()?'edit':'list')}${isAdmin()?'Chỉnh sửa':'Xem chi tiết'}</button>${c._edited&&isAdmin()&&CONTRACT_SEED[k]&&!CONTRACT_SEED[k].missing?`<button class="btn btn-g btn-sm" data-cr="${k}">${ic('undo')}Khôi phục theo bản scan HĐ</button>`:''}${c._edited?'<span class="hint" style="margin:6px 0 0">Đã chỉnh sửa trên web</span>':''}</div>
+      ${myProps.length?`<div class="flag ${myProps.some(p=>p.status==='rejected')?'bad':''}">${ic('info')}<div>${myProps.filter(p=>p.status==='pending').length?`${myProps.filter(p=>p.status==='pending').length} đề xuất phụ lục đang chờ ${isAdmin()?'anh duyệt':'admin duyệt'}. `:''}${myProps.filter(p=>p.status==='rejected').length?`${myProps.filter(p=>p.status==='rejected').length} đề xuất bị từ chối — mở để xem lý do.`:''}</div></div>`:''}
+      <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn ${isAdmin()?'btn-p':'btn-o'} btn-sm" data-ce="${k}">${ic(isAdmin()?'edit':'list')}${isAdmin()?'Chỉnh sửa':'Xem chi tiết'}</button><button class="btn btn-o btn-sm" data-apx="${k}">${ic('file')}Phụ lục / HĐ liên quan${apx.length?` (${apx.length})`:''}</button>${c0._edited&&isAdmin()&&CONTRACT_SEED[k]&&!CONTRACT_SEED[k].missing?`<button class="btn btn-g btn-sm" data-cr="${k}">${ic('undo')}Khôi phục theo bản scan HĐ</button>`:''}${c0._edited?'<span class="hint" style="margin:6px 0 0">Đã chỉnh sửa trên web</span>':''}</div>
     </div></div>`; }).join('')}</div>`;
   $$('[data-ce]',v).forEach(b=>b.onclick=()=>contractEditor(b.dataset.ce));
-  $$('[data-cr]',v).forEach(b=>b.onclick=async()=>{ if(!(await confirmBox('Khôi phục','Bỏ các chỉnh sửa trên web và dùng lại dữ liệu trích từ bản scan hợp đồng?','Khôi phục',true))) return; try{ await STORE.resetContract(b.dataset.cr); toast('Đã khôi phục.'); }catch(e){ toast('Lỗi: '+e.message,true); } });
+  $$('[data-apx]',v).forEach(b=>b.onclick=()=>apxManager(b.dataset.apx));
+  $$('[data-grant]',v).forEach(cb=>cb.onchange=async()=>{
+    const k=cb.dataset.grant, on=cb.checked; cb.disabled=true;
+    try{ await saveContractPatch(k, doc=>{ doc.grants=Object.assign({}, doc.grants, {appendix:on, by:CUR.user.name, at:new Date().toISOString()}); }); toast((on?'Đã cấp quyền đề xuất phụ lục cho ':'Đã thu hồi quyền của ')+contractLabel(k)+'.'); }
+    catch(e){ cb.checked=!on; cb.disabled=false; toast('Lỗi: '+e.message,true); }
+  });
+  $$('[data-cr]',v).forEach(b=>b.onclick=async()=>{ if(!(await confirmBox('Khôi phục','Bỏ các chỉnh sửa trên web và dùng lại dữ liệu trích từ bản scan hợp đồng?<br>Phụ lục / HĐ liên quan và quyền đã cấp được giữ nguyên.','Khôi phục',true))) return;
+    const k=b.dataset.cr; const cur=DB.contracts[k]||{};
+    try{
+      if((cur.appendices||[]).length || cur.grants){ const keep={building:k.split('_')[0], service:k.slice(k.indexOf('_')+1), appendices:cur.appendices||[], grants:cur.grants||{}}; await STORE.resetContract(k); await STORE.saveContract(k, keep); }
+      else await STORE.resetContract(k);
+      toast('Đã khôi phục.');
+    }catch(e){ toast('Lỗi: '+e.message,true); } });
+}
+
+/* ---------- Phụ lục / HĐ dịch vụ liên quan: danh sách, duyệt đề xuất ---------- */
+function apxManager(key){
+  const c0=getContract(key); const td=todayLocal();
+  const canAdd = isAdmin() || isGranted(key);
+  const list=(c0.appendices||[]).slice().sort((a,b)=>(b.effectiveFrom||'').localeCompare(a.effectiveFrom||''));
+  const props=apxProposals(key).sort((a,b)=>(b.at||'').localeCompare(a.at||''));
+  const cNow=getContractAt(key, td);
+  const PST={pending:['Chờ duyệt','s-pending'], approved:['Đã duyệt','s-approved'], rejected:['Bị từ chối','s-rejected'], withdrawn:['Đã rút','s-draft']};
+  const apxRow=a=>{ const st=apxState(a, td); const o=a.overrides||{}; const ch=[];
+    if((a.items||[]).length) ch.push(`${a.items.length} lỗi ${a.mode==='replace'?'(thay toàn bộ danh mục)':'(thêm/sửa)'}`);
+    if((a.removeCodes||[]).length) ch.push('bỏ lỗi '+a.removeCodes.join(', '));
+    if(o.monthlyFee) ch.push('phí '+fmtd(o.monthlyFee)); if(o.contractValue) ch.push('giá trị HĐ '+fmtd(o.contractValue)); if(o.termTo) ch.push('hạn đến '+dDMY(o.termTo)); if((a.tiers||[]).length) ch.push('khung điểm mới');
+    return `<tr><td><b>${esc(apxLabel(a))}</b>${a.title?`<div class="muted">${esc(a.title)}</div>`:''}${safeUrl(a.fileUrl)?`<div><a href="${esc(a.fileUrl)}" target="_blank" rel="noopener noreferrer">Bản scan</a></div>`:''}</td><td>${dDMY(a.effectiveFrom)||'—'} – ${a.effectiveTo?dDMY(a.effectiveTo):'…'}<div><span class="pill ${st.cls}">${esc(st.t)}</span></div></td><td><div class="muted">${esc(ch.join(' · ')||'—')}</div>${a.proposedBy?`<div class="muted">Đề xuất: ${esc(a.proposedBy)}</div>`:''}</td>
+      <td style="white-space:nowrap">${isAdmin()?`<button class="btn btn-g btn-sm" data-ae="${esc(a.id)}" title="Sửa">${ic('edit')}</button><button class="btn btn-g btn-sm" data-av="${esc(a.id)}" title="${a.status==='void'?'Khôi phục hiệu lực':'Hủy hiệu lực'}">${ic(a.status==='void'?'undo':'x')}</button><button class="btn btn-g btn-sm" data-ad="${esc(a.id)}" title="Xóa">${ic('trash')}</button>`:`<button class="btn btn-g btn-sm" data-ae="${esc(a.id)}" title="Xem">${ic('list')}</button>`}</td></tr>`; };
+  const body=`
+    <div class="flag ${isGranted(key)?'ok':''}" style="margin-top:0">${ic('info')}<div>${isAdmin()?`Quyền BQL ${esc(BUILDINGS[c0.building].name)} đề xuất phụ lục cho hợp đồng này: <b>${isGranted(key)?'Đã cấp':'Chưa cấp'}</b> (đổi ở bảng <b>Cấp quyền dự án</b>).`:isGranted(key)?'Dự án đã được cấp quyền đề xuất phụ lục / hợp đồng dịch vụ liên quan. Đề xuất sẽ áp dụng sau khi Quản lý vận hành duyệt.':'Dự án chưa được cấp quyền đề xuất phụ lục — liên hệ Quản lý vận hành nếu có phụ lục / HĐ mới.'}</div></div>
+    <h4 style="margin:14px 0 8px;color:var(--aub);font-size:12px;text-transform:uppercase;letter-spacing:.08em">Phụ lục / hợp đồng liên quan đã nhập</h4>
+    ${list.length?`<table class="t"><thead><tr><th>Văn bản</th><th style="width:170px">Hiệu lực</th><th>Nội dung điều chỉnh</th><th></th></tr></thead><tbody>${list.map(apxRow).join('')}</tbody></table>`:'<div class="hint">Chưa có phụ lục / HĐ liên quan nào.</div>'}
+    ${props.length?`<h4 style="margin:16px 0 8px;color:var(--aub);font-size:12px;text-transform:uppercase;letter-spacing:.08em">Đề xuất từ BQL</h4><table class="t"><thead><tr><th>Văn bản đề xuất</th><th>Người gửi</th><th>Trạng thái</th><th></th></tr></thead><tbody>${props.map(p=>{ const a=p.apx||{}; const st=PST[p.status]||[p.status,'']; const mine=!isAdmin(); return `<tr><td><b>${esc(apxLabel(a))}</b><div class="muted">Hiệu lực từ ${dDMY(a.effectiveFrom)||'—'} · ${(a.items||[]).length} lỗi</div>${p.reviewNote?`<div class="muted" style="color:var(--bad)">Lý do: ${esc(p.reviewNote)}</div>`:''}</td><td>${esc(p.by||'')}<div class="muted">${dDMY(p.at)}</div></td><td><span class="pill ${st[1]}">${st[0]}</span></td><td style="white-space:nowrap">${isAdmin()&&p.status==='pending'?`<button class="btn btn-p btn-sm" data-pv="${esc(p.id)}">${ic('check')}Xem &amp; duyệt</button><button class="btn btn-g btn-sm" data-pr="${esc(p.id)}">${ic('x')}Từ chối</button>`:''}${mine&&isGranted(key)&&['pending','rejected'].includes(p.status)?`<button class="btn btn-g btn-sm" data-pe="${esc(p.id)}" title="Sửa và gửi lại">${ic('edit')}</button><button class="btn btn-g btn-sm" data-pw="${esc(p.id)}" title="Rút đề xuất">${ic('x')}</button>`:''}</td></tr>`; }).join('')}</tbody></table>`:''}
+    ${cNow && !cNow.missing?`<h4 style="margin:16px 0 8px;color:var(--aub);font-size:12px;text-transform:uppercase;letter-spacing:.08em">Danh mục chế tài đang áp dụng hôm nay (${(cNow.items||[]).length} lỗi)</h4>
+    <table class="t"><thead><tr><th style="width:50px">Mã</th><th>Hành vi vi phạm</th><th>Mức phạt</th></tr></thead><tbody>${(cNow.items||[]).map(it=>`<tr${it._apx?' style="background:var(--cream-l)"':''}><td><b>${esc(it.code)}</b></td><td>${esc(it.title)}<div class="muted">${esc(it.ref||'')}</div></td><td><div class="muted">${esc(levelSummary(it.levels||[]))}</div></td></tr>`).join('')}</tbody></table><div class="hint">Dòng tô nền: điều khoản lấy từ phụ lục / HĐ liên quan.</div>`:''}`;
+  modal({title:'Phụ lục / HĐ liên quan · '+contractLabel(key), body, wide:true,
+    foot:`<button class="btn btn-o" data-x>Đóng</button>${canAdd?`<button class="btn btn-p" id="apxNew">${ic('plus')}${isAdmin()?'Thêm phụ lục / HĐ liên quan':'Đề xuất phụ lục / HĐ liên quan'}</button>`:''}`,
+    onMount:(el,close)=>{
+      const reopen=()=>{ close(); apxManager(key); };
+      if($('#apxNew',el)) $('#apxNew',el).onclick=()=>{ close(); apxEditor(key, null, {}); };
+      $$('[data-ae]',el).forEach(b=>b.onclick=()=>{ const a=list.find(x=>x.id===b.dataset.ae); if(!a) return; close(); apxEditor(key, a, {readonly:!isAdmin()}); });
+      $$('[data-av]',el).forEach(b=>b.onclick=async()=>{ const a=list.find(x=>x.id===b.dataset.av); if(!a) return; const voiding=a.status!=='void';
+        if(voiding && !(await confirmBox('Hủy hiệu lực', `Hủy hiệu lực ${esc(apxLabel(a))}? Biên bản lập sau đó (và biên bản chưa chính thức khi đồng bộ lại) sẽ không còn dùng điều khoản của văn bản này.`, 'Hủy hiệu lực', true))) return;
+        try{ await saveApxTo(apxTargets(a.id).length?apxTargets(a.id):[key], Object.assign({}, a, {status:voiding?'void':'active'})); toast(voiding?'Đã hủy hiệu lực.':'Đã khôi phục hiệu lực.'); reopen(); }catch(e){ toast('Lỗi: '+e.message,true); } });
+      $$('[data-ad]',el).forEach(b=>b.onclick=async()=>{ const a=list.find(x=>x.id===b.dataset.ad); if(!a) return; const tg=apxTargets(a.id);
+        if(!(await confirmBox('Xóa phụ lục', `Xóa ${esc(apxLabel(a))} khỏi ${tg.length>1?tg.length+' hợp đồng: '+tg.map(k=>esc(contractLabel(k))).join(', '):'hợp đồng này'}? Biên bản chính thức đã lập giữ nguyên nội dung.`, 'Xóa', true))) return;
+        try{ await saveApxTo([], a, tg); toast('Đã xóa.'); reopen(); }catch(e){ toast('Lỗi: '+e.message,true); } });
+      $$('[data-pv]',el).forEach(b=>b.onclick=()=>{ const p=props.find(x=>x.id===b.dataset.pv); if(!p) return; close(); apxEditor(key, p.apx, {proposal:p}); });
+      $$('[data-pe]',el).forEach(b=>b.onclick=()=>{ const p=props.find(x=>x.id===b.dataset.pe); if(!p) return; close(); apxEditor(key, p.apx, {proposal:p}); });
+      $$('[data-pr]',el).forEach(b=>b.onclick=async()=>{ const p=props.find(x=>x.id===b.dataset.pr); if(!p) return; const why=await promptBox('Từ chối đề xuất phụ lục','Lý do từ chối (bắt buộc)',''); if(why===null) return; if(!why) return toast('Nhập lý do.',true);
+        try{ await STORE.saveAudit(p.id, Object.assign({}, p, {status:'rejected', reviewNote:why, reviewedBy:CUR.user.name, reviewedAt:new Date().toISOString()})); toast('Đã từ chối đề xuất.'); reopen(); }catch(e){ toast('Lỗi: '+e.message,true); } });
+      $$('[data-pw]',el).forEach(b=>b.onclick=async()=>{ const p=props.find(x=>x.id===b.dataset.pw); if(!p) return; if(!(await confirmBox('Rút đề xuất','Rút đề xuất phụ lục này?','Rút đề xuất',true))) return;
+        try{ await STORE.saveAudit(p.id, Object.assign({}, p, {status:'withdrawn', at:new Date().toISOString()})); toast('Đã rút đề xuất.'); reopen(); }catch(e){ toast('Lỗi: '+e.message,true); } });
+    }});
+}
+/** Các hợp đồng đang chứa phụ lục id */
+function apxTargets(id){ return Object.keys(DB.contracts).filter(k=>(DB.contracts[k].appendices||[]).some(a=>a.id===id)); }
+/** Ghi phụ lục vào các hợp đồng `targets`, gỡ khỏi các hợp đồng `removeFrom` (mặc định: các HĐ đang chứa mà không còn được chọn) */
+async function saveApxTo(targets, apx, removeFrom){
+  const rm=(removeFrom||apxTargets(apx.id)).filter(k=>!targets.includes(k));
+  const clean=JSON.parse(JSON.stringify(apx));
+  for(const k of targets) await saveContractPatch(k, doc=>{ const L=doc.appendices=(doc.appendices||[]).slice(); const i=L.findIndex(x=>x.id===clean.id); if(i>=0) L[i]=clean; else L.push(clean); });
+  for(const k of rm) await saveContractPatch(k, doc=>{ doc.appendices=(doc.appendices||[]).filter(x=>x.id!==clean.id); });
+}
+/** Số biên bản chưa chính thức bị lệch điều khoản sau khi đổi phụ lục */
+function staleDraftCount(keys){ return DB.records.filter(r=>keys.includes(r.contractKey) && r.status!=='approved' && lineSync(r).length).length; }
+
+/* ---------- Soạn phụ lục / HĐ liên quan (admin: lưu & áp dụng; BQL: gửi đề xuất) ---------- */
+function apxEditor(key, src, opt){
+  opt=opt||{}; const ro=!!opt.readonly; const prop=opt.proposal||null;
+  const a=src?JSON.parse(JSON.stringify(src)):{id:'apx'+uid(), kind:'appendix', no:'', signDate:'', effectiveFrom:todayLocal(), effectiveTo:'', title:'', fileUrl:'', mode:'merge', removeCodes:[], items:[], tiers:[], overrides:{}, status:'active'};
+  a.overrides=a.overrides||{}; a.overrides.clauses=a.overrides.clauses||{}; a.overrides.partyB=a.overrides.partyB||{}; a.items=a.items||[]; a.tiers=a.tiers||[]; a.removeCodes=a.removeCodes||[];
+  const base=getContractAt(key, todayLocal()); // giá trị đang áp dụng hôm nay — dùng làm gợi ý
+  const allKeys=contractKeysFor(CUR.user);
+  const curTargets=apxTargets(a.id); const targets=new Set(curTargets.length?curTargets:[key]);
+  const dis=ro?'disabled':'';
+  const f=(lbl,path,type='text',span,ph)=>{ const val=path.split('.').reduce((o,k)=>o&&o[k],a); return `<div class="${span?'span2':''}"><label class="f">${lbl}</label>${type==='area'?`<textarea data-ap="${path}" rows="2" ${dis} placeholder="${esc(ph||'')}">${esc(val||'')}</textarea>`:`<input type="${type}" data-ap="${path}" value="${esc(val==null?'':val)}" ${dis} placeholder="${esc(ph||'')}">`}</div>`; };
+  const H=t=>`<h4 style="margin:16px 0 8px;color:var(--aub);font-size:12px;text-transform:uppercase;letter-spacing:.08em;display:flex;justify-content:space-between;align-items:center">${t}</h4>`;
+  const title = ro?'Phụ lục / HĐ liên quan':prop?(isAdmin()?'Duyệt đề xuất phụ lục':'Sửa đề xuất phụ lục'):(isAdmin()?(src?'Sửa phụ lục / HĐ liên quan':'Thêm phụ lục / HĐ liên quan'):'Đề xuất phụ lục / HĐ liên quan');
+  const body=`
+    ${prop?`<div class="flag" style="margin-top:0">${ic('info')}<div>Đề xuất của <b>${esc(prop.by||'')}</b> gửi ${dDMY(prop.at)}.${prop.reviewNote?' Lý do từ chối trước: '+esc(prop.reviewNote):''} ${isAdmin()?'Anh rà soát, chỉnh nếu cần rồi bấm <b>Duyệt &amp; áp dụng</b>.':''}</div></div>`:''}
+    ${!isAdmin()&&!ro?`<div class="flag" style="margin-top:0">${ic('info')}<div>Nhập đúng theo văn bản đã ký. Đề xuất được gửi đến Quản lý vận hành; chỉ áp dụng vào biên bản sau khi được duyệt.</div></div>`:''}
+    <div class="grid2">
+      <div><label class="f">Loại văn bản</label><select data-ap="kind" ${dis}>${Object.entries(APX_KIND).map(([k,t])=>`<option value="${k}" ${a.kind===k?'selected':''}>${t}</option>`).join('')}</select></div>
+      ${f('Số văn bản <span class="req">*</span>','no','text',false,'VD: 12/2026/PL-VNTLS24')}
+      ${f('Ngày ký','signDate','date')}
+      ${f('Hiệu lực từ <span class="req">*</span>','effectiveFrom','date')}
+      ${f('Hiệu lực đến (trống = đến khi có văn bản khác)','effectiveTo','date')}
+      ${f('Link bản scan (Google Drive…)','fileUrl','url',false,'https://…')}
+      ${f('Nội dung tóm tắt (in trong phần Căn cứ của biên bản)','title','text',true,'VD: điều chỉnh mức phạt vi phạm và bổ sung lỗi camera')}
+    </div>
+    ${isAdmin()&&!ro?`${H('Áp dụng cho các dự án / hợp đồng')}<div class="hint" style="margin-top:0">Một phụ lục có thể áp dụng cho nhiều hợp đồng giống nhau (VD: cùng nhà thầu, cùng khung chế tài).</div><div style="display:flex;flex-wrap:wrap;gap:6px 14px">${allKeys.map(k=>`<label class="ddchk"><input type="checkbox" data-tg="${k}" ${targets.has(k)?'checked':''}> ${esc(contractLabel(k))}</label>`).join('')}</div>`:''}
+    ${H(`Điều khoản chế tài (danh mục lỗi &amp; mức phạt)${ro?'':`<span style="display:flex;gap:6px"><button class="btn btn-o btn-sm" id="apPaste">${ic('copy')}Dán bảng từ Word/Excel</button><button class="btn btn-o btn-sm" id="apItAdd">${ic('plus')}Thêm lỗi</button></span>`}`)}
+    <div class="grid2"><div><label class="f">Cách áp dụng</label><select data-ap="mode" ${dis}><option value="merge" ${a.mode!=='replace'?'selected':''}>Bổ sung / thay thế lỗi cùng mã, giữ các lỗi khác của HĐ</option><option value="replace" ${a.mode==='replace'?'selected':''}>Thay toàn bộ danh mục lỗi của HĐ bằng danh mục dưới đây</option></select></div>
+      <div><label class="f">Bỏ các lỗi theo mã (cách nhau dấu phẩy)</label><input id="apRm" value="${esc(a.removeCodes.join(', '))}" ${dis} placeholder="VD: 06, 09"></div></div>
+    <div id="apItems" style="margin-top:8px"></div>
+    ${H(`Điều chỉnh khác <span class="hint" style="margin:0;text-transform:none;letter-spacing:0;font-weight:400">— để trống = giữ như hợp đồng hiện tại</span>`)}
+    <div class="grid2">
+      <div><label class="f">Phí dịch vụ/tháng mới (chưa VAT)</label><input type="number" data-ap="overrides.monthlyFee" value="${esc(a.overrides.monthlyFee==null?'':a.overrides.monthlyFee)}" ${dis} placeholder="${esc(fmt(base.monthlyFee))}"></div>
+      <div><label class="f">Giá trị hợp đồng mới</label><input type="number" data-ap="overrides.contractValue" value="${esc(a.overrides.contractValue==null?'':a.overrides.contractValue)}" ${dis} placeholder="${esc(fmt(base.contractValue))}"></div>
+      ${f('Diễn giải phí','overrides.feeNote','text',true,base.feeNote||'')}
+      ${f('Gia hạn HĐ đến ngày','overrides.termTo','date')}
+      <div><label class="f">Trần phạt (% phí tháng)</label><input type="number" data-ap="overrides.capPct" value="${esc(a.overrides.capPct==null?'':a.overrides.capPct)}" ${dis} placeholder="${esc(base.capPct||8)}"></div>
+      <div><label class="f">Thời hạn khắc phục (ngày)</label><input type="number" data-ap="overrides.remedyDays" value="${esc(a.overrides.remedyDays==null?'':a.overrides.remedyDays)}" ${dis} placeholder="${esc(base.remedyDays||3)}"></div>
+      ${f('Căn cứ phạt (thay dòng “Căn cứ phụ lục phạt”)','overrides.penaltyRef','text',true,base.penaltyRef||'')}
+      ${f('Quyền khấu trừ (in trên biên bản)','overrides.clauses.deduct','area',true)}
+      ${f('Điều khoản nhắc nhở / khắc phục','overrides.clauses.notice','area',true)}
+    </div>
+    <div id="apKindContract" style="${a.kind==='contract'?'':'display:none'}">${H('Thông tin hợp đồng dịch vụ liên quan')}
+      <div class="grid2">${f('Số hợp đồng (thay số HĐ in trên biên bản)','overrides.contractNo')}${f('Ngày ký HĐ','overrides.contractDate','date')}${f('Hiệu lực HĐ từ','overrides.termFrom','date')}${f('Nhà thầu (Bên B) – tên pháp nhân','overrides.partyB.name')}${f('MST Bên B','overrides.partyB.tax')}${f('Người đại diện Bên B','overrides.partyB.rep')}${f('Địa chỉ Bên B','overrides.partyB.addr','text',true)}</div></div>
+    ${H(`Khung điểm chất lượng tháng mới (nếu văn bản quy định)${ro?'':`<button class="btn btn-o btn-sm" id="apTiAdd">${ic('plus')}Thêm khung</button>`}`)}
+    <div id="apTiers"></div>`;
+  const footBtn = ro?'':(isAdmin()?`<button class="btn btn-p" id="apSave">${ic(prop?'check':'save')}${prop?'Duyệt &amp; áp dụng':'Lưu &amp; áp dụng'}</button>`:`<button class="btn btn-p" id="apSave">${ic('send')}${prop?'Gửi lại đề xuất':'Gửi đề xuất cho admin'}</button>`);
+  modal({title:title+' · '+contractLabel(key), body, wide:true, foot:`<button class="btn btn-o" data-x>${ro?'Đóng':'Hủy'}</button>${footBtn}`,
+    onMount:(el,close)=>{
+      const drawItems=()=>{ $('#apItems',el).innerHTML=`<table class="t"><thead><tr><th style="width:50px">Mã</th><th>Hành vi vi phạm</th><th>Mức phạt theo lần</th>${ro?'':'<th></th>'}</tr></thead><tbody>${a.items.map((it,i)=>{ const exists=(base.items||[]).some(x=>String(x.code)===String(it.code)); return `<tr><td><b>${esc(it.code)}</b>${a.mode!=='replace'?`<div class="muted">${exists?'thay lỗi HĐ':'lỗi mới'}</div>`:''}</td><td>${esc(it.title)}<div class="muted">${esc(it.ref||'(căn cứ tự ghi theo số văn bản)')}</div></td><td>${(it.levels||[]).map((l,j)=>`<div style="font-size:11px">Lần ${j+1}${j===it.levels.length-1&&it.levels.length>1?'+':''}: ${esc(l.t||levelSummary([l]).replace(/^L1: /,''))}</div>`).join('')}</td>${ro?'':`<td style="white-space:nowrap"><button class="btn btn-g btn-sm" data-ie="${i}">${ic('edit')}</button><button class="btn btn-g btn-sm" data-id="${i}">${ic('trash')}</button></td>`}</tr>`; }).join('')||`<tr><td colspan="4" class="empty">Văn bản không thay đổi danh mục lỗi</td></tr>`}</tbody></table>`;
+        $$('[data-ie]',el).forEach(b=>b.onclick=()=>itemEditor(a.items[+b.dataset.ie], it=>{ a.items[+b.dataset.ie]=it; drawItems(); }));
+        $$('[data-id]',el).forEach(b=>b.onclick=()=>{ a.items.splice(+b.dataset.id,1); drawItems(); }); };
+      const drawTiers=()=>{ $('#apTiers',el).innerHTML=a.tiers.length?`<table class="t"><thead><tr><th style="width:80px">Từ (%)</th><th style="width:80px">Đến (%)</th><th style="width:80px">% trừ phí</th><th>Tên mức</th><th>Chế tài</th>${ro?'':'<th></th>'}</tr></thead><tbody>${a.tiers.map((t,i)=>`<tr>${['min','max','pct','label','action'].map(k=>`<td><input data-t="${i}.${k}" value="${esc(t[k])}" ${dis} ${['min','max','pct'].includes(k)?'type="number" step="0.01"':''}></td>`).join('')}${ro?'':`<td><button class="btn btn-g btn-sm" data-td="${i}">${ic('trash')}</button></td>`}</tr>`).join('')}</tbody></table>`:'<div class="hint">Giữ khung điểm của hợp đồng.</div>';
+        $$('[data-t]',el).forEach(inp=>inp.oninput=()=>{ const [i,k]=inp.dataset.t.split('.'); a.tiers[+i][k]=['min','max','pct'].includes(k)?Number(inp.value):inp.value; });
+        $$('[data-td]',el).forEach(b=>b.onclick=()=>{ a.tiers.splice(+b.dataset.td,1); drawTiers(); }); };
+      drawItems(); drawTiers();
+      const kindSel=$('[data-ap=kind]',el); kindSel.onchange=()=>{ $('#apKindContract',el).style.display=kindSel.value==='contract'?'':'none'; };
+      const modeSel=$('[data-ap=mode]',el); modeSel.onchange=()=>{ a.mode=modeSel.value; drawItems(); };
+      if(ro) return;
+      $('#apItAdd',el).onclick=()=>itemEditor({code:'', title:'', ref:'', levels:[{a:0,t:''}]}, it=>{ a.items.push(it); drawItems(); });
+      $('#apTiAdd',el).onclick=()=>{ a.tiers.push({min:0,max:0,pct:0,label:'',action:''}); drawTiers(); };
+      $('#apPaste',el).onclick=()=>pasteItemsBox(items=>{ items.forEach(it=>{ const i=a.items.findIndex(x=>String(x.code)===String(it.code)); if(i>=0) a.items[i]=it; else a.items.push(it); }); drawItems(); });
+      $('#apSave',el).onclick=async()=>{
+        $$('[data-ap]',el).forEach(inp=>{ const ps=inp.dataset.ap.split('.'); let o=a; for(let i=0;i<ps.length-1;i++){ o[ps[i]]=o[ps[i]]||{}; o=o[ps[i]]; } const k=ps[ps.length-1];
+          if(inp.type==='number') o[k]=inp.value===''?null:Number(inp.value); else o[k]=inp.value.trim(); });
+        a.removeCodes=$('#apRm',el).value.split(/[,;\s]+/).map(x=>x.trim()).filter(Boolean);
+        if(a.kind!=='contract'){ ['contractNo','contractDate','termFrom'].forEach(k=>delete a.overrides[k]); a.overrides.partyB={}; }
+        const errs=[];
+        if(!a.no) errs.push('Nhập số văn bản.');
+        if(a.fileUrl && !safeUrl(a.fileUrl)) errs.push('Link bản scan phải bắt đầu bằng https://');
+        if(!a.effectiveFrom) errs.push('Nhập ngày bắt đầu hiệu lực.');
+        if(a.effectiveTo && a.effectiveTo<a.effectiveFrom) errs.push('Ngày hết hiệu lực trước ngày bắt đầu.');
+        const codes=a.items.map(x=>String(x.code)); const dup=codes.filter((x,i)=>codes.indexOf(x)!==i); if(dup.length) errs.push('Trùng mã lỗi: '+[...new Set(dup)].join(', ')+'.');
+        if(a.items.some(x=>!(x.levels||[]).length)) errs.push('Mỗi lỗi cần ít nhất 1 mức phạt.');
+        if(a.mode==='replace' && !a.items.length) errs.push('Chọn "Thay toàn bộ danh mục" thì phải có ít nhất 1 lỗi.');
+        const o=a.overrides; const hasOv=['monthlyFee','contractValue','capPct','remedyDays'].some(k=>o[k]!=null) || ['feeNote','termTo','penaltyRef','contractNo','contractDate','termFrom'].some(k=>o[k]) || Object.values(o.clauses||{}).some(Boolean) || Object.values(o.partyB||{}).some(Boolean);
+        if(!a.items.length && !a.removeCodes.length && !a.tiers.length && !hasOv) errs.push('Văn bản chưa có nội dung điều chỉnh nào (lỗi/mức phạt, phí, thời hạn…).');
+        if(a.tiers.some(t=>Number(t.min)>Number(t.max))) errs.push('Khung điểm có "Từ" lớn hơn "Đến".');
+        if(errs.length) return toast(errs.join(' '), true);
+        const sel=isAdmin()?$$('[data-tg]',el).filter(x=>x.checked).map(x=>x.dataset.tg):[key];
+        if(!sel.length) return toast('Chọn ít nhất 1 hợp đồng áp dụng.', true);
+        const btn=$('#apSave',el); btn.disabled=true; busy(true, isAdmin()?'Đang lưu và đồng bộ điều khoản…':'Đang gửi đề xuất…');
+        try{
+          if(isAdmin()){
+            if(prop){ a.proposedBy=prop.by; a.proposalId=prop.id; }
+            a.status=a.status==='void'?'void':'active'; a.savedBy=CUR.user.name; a.savedAt=new Date().toISOString();
+            await saveApxTo(sel, a);
+            if(prop) await STORE.saveAudit(prop.id, Object.assign({}, prop, {status:'approved', apx:a, reviewNote:'', reviewedBy:CUR.user.name, reviewedAt:new Date().toISOString()}));
+            busy(false); close();
+            const stale=staleDraftCount(sel);
+            toast(`Đã ${prop?'duyệt và ':''}áp dụng ${apxLabel(a)} cho ${sel.length} hợp đồng.${stale?` Có ${stale} biên bản chưa chính thức cần đồng bộ lại (mở biên bản → “Đồng bộ theo phụ lục”).`:''}`);
+          } else {
+            const c=getContract(key);
+            const pid=prop?prop.id:`${key}_PL${uid()}`;
+            await STORE.saveAudit(pid, {id:pid, kind:'apxProposal', building:c.building, service:c.service, contractKey:key, period:curPeriod(), status:'pending', apx:a, by:CUR.user.name, byId:CUR.user.id, at:new Date().toISOString(), reviewNote:''});
+            busy(false); close(); toast('Đã gửi đề xuất phụ lục cho admin duyệt.');
+          }
+        }catch(e){ busy(false); btn.disabled=false; toast('Chưa lưu được: '+e.message+(e.code==='forbidden'?' (tài khoản không có quyền ghi dữ liệu này trên máy chủ)':''), true); }
+      };
+    }});
+}
+function pasteItemsBox(onOk){
+  modal({title:'Dán bảng chế tài từ Word / Excel', wide:true, body:`<div class="hint" style="margin-top:0">Bôi đen bảng phạt vi phạm trong file Word/Excel của phụ lục → Copy → dán vào ô dưới. Mỗi dòng 1 lỗi, theo thứ tự cột: <b>STT | Hành vi vi phạm | Lần 1 | Lần 2 | Lần 3…</b>. Ô ghi “Nhắc nhở/Cảnh cáo” = 0đ; “200.000đ” = phạt cố định; “5% giá trị HĐ” = theo %. Kiểm tra lại từng dòng sau khi dán.</div>
+    <textarea id="pzTxt" rows="8" placeholder="01	Nhân viên ngủ trong giờ làm việc	Nhắc nhở	Phạt 200.000đ	Phạt 400.000đ; thay nhân viên"></textarea>
+    <div id="pzPrev" style="margin-top:10px"></div>`,
+    foot:`<button class="btn btn-o" data-x>Hủy</button><button class="btn btn-p" id="pzOk" disabled>${ic('check')}Đưa vào phụ lục</button>`,
+    onMount:(el,close)=>{ let res={items:[],skipped:[]};
+      $('#pzTxt',el).oninput=()=>{ res=parsePenaltyTable($('#pzTxt',el).value);
+        $('#pzPrev',el).innerHTML=(res.items.length?`<table class="t"><thead><tr><th>Mã</th><th>Hành vi</th><th>Mức phạt nhận được</th></tr></thead><tbody>${res.items.map(it=>`<tr><td>${esc(it.code)}</td><td>${esc(it.title)}</td><td class="muted">${esc(levelSummary(it.levels))}</td></tr>`).join('')}</tbody></table>`:'')+(res.skipped.length?`<div class="hint">Bỏ qua ${res.skipped.length} dòng không đọc được (tiêu đề hoặc thiếu cột mức phạt).</div>`:'');
+        $('#pzOk',el).disabled=!res.items.length; };
+      $('#pzOk',el).onclick=()=>{ onOk(res.items); close(); toast(`Đã thêm ${res.items.length} lỗi — kiểm tra lại mức phạt từng lỗi.`); };
+    }});
 }
 function levelSummary(L){ return L.map((l,i)=>`L${i+1}: ${l.pct!=null?(l.pct+(l.pctMax!=null?'–'+l.pctMax:'')+'% '+({fee:'phí tháng',contract:'giá trị HĐ',asset:'giá trị TS'}[l.base]||'')):l.min!=null?(fmt(l.min)+(l.max!=null?'–'+fmt(l.max):'+')):fmt(l.a)}`).join(' · '); }
 function contractEditor(key){
@@ -2163,6 +2495,7 @@ function contractEditor(key){
         $$('[data-p]',el).forEach(inp=>{ const ps=inp.dataset.p.split('.'); let o=c; for(let i=0;i<ps.length-1;i++){ o[ps[i]]=o[ps[i]]||{}; o=o[ps[i]]; } o[ps[ps.length-1]]=inp.type==='number'?Number(inp.value):inp.value; });
         if(c.partyB.name && (c.items||[]).length) c.missing=false;
         c.flags=(c.flags||[]).filter(x=>!/^Chưa có hợp đồng/.test(x));
+        { const cur=DB.contracts[key]||{}; c.appendices=cur.appendices||[]; c.grants=cur.grants||{}; } // không ghi đè phụ lục/quyền vừa được cập nhật ở nơi khác
         try{ await STORE.saveContract(key, c); toast('Đã lưu hợp đồng.'); close(); }catch(e){ toast('Lỗi: '+e.message,true); }
       };
     }});
@@ -2244,7 +2577,7 @@ function emailBox(subject, body){
 }
 function signature(){ return `\nTrân trọng,\n${CUR.user.name}\n${isAdmin()?'Quản lý vận hành Non-CBD':'Ban Quản lý Tòa nhà '+BUILDINGS[CUR.user.building].name}\nESTA Property Management – A L'MAK Company`; }
 function emailForRecord(r){
-  const c=getContract(r.contractKey); const b=BUILDINGS[r.building]; const t=recTotals(r);
+  const c=getContractAt(r.contractKey, r.dateTime); const b=BUILDINGS[r.building]; const t=recTotals(r);
   const subject=`[${b.name}] Biên bản vi phạm ${r.no||''} – ${SERVICES[r.service].full} – ${dDMY(r.dateTime)}`;
   const lines=(r.lines||[]).map((l,i)=>`  ${i+1}. ${l.other?'[Lỗi ngoài khung HĐ – '+(l.group||'Khác')+'] ':''}${l.title} (lần ${l.level}, SL ${l.qty}): ${l.action}${l.amount?` – ${fmtd(l.amount)}`:''}${l.other&&l.amount?` (${otherNote(l,r).toLowerCase()})`:''}${l.comp?`; bồi thường ${fmtd(l.comp)}`:''}`).join('\n');
   const body=`Kính gửi: ${c.partyB.name||'Quý Công ty'}${c.partyB.rep?`\nĐại diện: ${c.partyB.rep} – ${c.partyB.repRole}`:''}
@@ -2263,7 +2596,7 @@ ${signature()}`;
   emailBox(subject, body);
 }
 function emailForNotice(n){
-  const c=getContract(n.contractKey); const b=BUILDINGS[c.building]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
+  const c=getContractAt(n.contractKey, n.date); const b=BUILDINGS[c.building]; const T=NOTICE_TYPES[n.type]||NOTICE_TYPES.remind1;
   const recs=(n.recordIds||[]).map(id=>DB.records.find(r=>r.id===id)).filter(Boolean);
   const sum=recs.reduce((s,r)=>s+recTotals(r).deduct,0);
   const subject=`[${b.name}] ${n.subject||T.subject}${n.no?` – Số ${n.no}`:''}`;
